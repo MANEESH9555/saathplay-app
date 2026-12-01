@@ -81,6 +81,35 @@ function parseMediaUrl(raw: string): ParsedMedia {
   return { kind: "iframe", src: url, label: "Web Player", rawUrl: url };
 }
 
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        elementId: string | HTMLElement,
+        options: {
+          videoId: string;
+          playerVars?: Record<string, number | string>;
+          events?: {
+            onReady?: (event: { target: YTPlayer }) => void;
+            onStateChange?: (event: { data: number; target: YTPlayer }) => void;
+          };
+        }
+      ) => YTPlayer;
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+interface YTPlayer {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  getPlayerState: () => number;
+  loadVideoById: (videoId: string) => void;
+  destroy: () => void;
+}
+
 interface ChatMessage {
   id: string;
   sender: string;
@@ -133,18 +162,21 @@ export default function SaathPlay() {
   const [receivingLiveVideo, setReceivingLiveVideo] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayer | null>(null);
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
   const isRemoteAction = useRef(false);
   const roomIdRef = useRef("");
   const coupleCodeRef = useRef("");
   const partnerJoinedRef = useRef(false);
   const mediaRef = useRef<ParsedMedia>(media);
+  const lastYtTimeRef = useRef<number>(0);
 
   // WebRTC Refs
   const videoPeerRef = useRef<RTCPeerConnection | null>(null);
   const localVideoStreamRef = useRef<MediaStream | null>(null);
 
   const [isSharingScreen, setIsSharingScreen] = useState(false);
+  const [partnerScreenActive, setPartnerScreenActive] = useState(false);
   const remoteScreenRef = useRef<HTMLVideoElement | null>(null);
   const screenPeerRef = useRef<RTCPeerConnection | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
@@ -203,6 +235,107 @@ export default function SaathPlay() {
     mediaRef.current = media;
   }, [media]);
 
+  // Load Official YouTube IFrame API
+  useEffect(() => {
+    if (typeof window !== "undefined" && !window.YT) {
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.body.appendChild(tag);
+    }
+  }, []);
+
+  // Two-Way YouTube Player Setup (Play, Pause & Seek synced both ways!)
+  useEffect(() => {
+    if (media.kind !== "youtube") {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {}
+        ytPlayerRef.current = null;
+      }
+      return;
+    }
+
+    const ytId = media.id;
+    let cancelled = false;
+
+    const initYouTubePlayer = () => {
+      if (cancelled || !window.YT || !window.YT.Player || !ytHostRef.current) return;
+
+      if (ytPlayerRef.current && typeof ytPlayerRef.current.loadVideoById === "function") {
+        ytPlayerRef.current.loadVideoById(ytId);
+        return;
+      }
+
+      ytHostRef.current.innerHTML = "";
+      const targetDiv = document.createElement("div");
+      ytHostRef.current.appendChild(targetDiv);
+
+      ytPlayerRef.current = new window.YT.Player(targetDiv, {
+        videoId: ytId,
+        playerVars: {
+          autoplay: 1,
+          playsinline: 1,
+          rel: 0,
+          modestbranding: 1,
+        },
+        events: {
+          onStateChange: (event) => {
+            if (isRemoteAction.current || !socket || !roomIdRef.current) return;
+            const currentTime = event.target.getCurrentTime?.() || 0;
+            lastYtTimeRef.current = currentTime;
+
+            if (event.data === 1) {
+              // PLAYING -> Sync to partner
+              socket.emit("video-action", {
+                roomId: roomIdRef.current,
+                type: "play",
+                currentTime,
+              });
+            } else if (event.data === 2) {
+              // PAUSED -> Sync pause to partner
+              socket.emit("video-action", {
+                roomId: roomIdRef.current,
+                type: "pause",
+                currentTime,
+              });
+            }
+          },
+        },
+      });
+    };
+
+    if (window.YT && window.YT.Player) {
+      initYouTubePlayer();
+    } else {
+      window.onYouTubeIframeAPIReady = initYouTubePlayer;
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [media, socket]);
+
+  // Detect YouTube manual timeline seek & sync to partner
+  useEffect(() => {
+    if (media.kind !== "youtube" || !socket) return;
+    const interval = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player || typeof player.getCurrentTime !== "function" || isRemoteAction.current) return;
+      const now = player.getCurrentTime();
+      if (Math.abs(now - lastYtTimeRef.current) > 2.2) {
+        socket.emit("video-action", {
+          roomId: roomIdRef.current,
+          type: "seek",
+          currentTime: now,
+        });
+      }
+      lastYtTimeRef.current = now;
+    }, 900);
+
+    return () => clearInterval(interval);
+  }, [media.kind, socket]);
+
   // Register Service Worker & Restore Saved Couple Channel on Startup
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -219,7 +352,6 @@ export default function SaathPlay() {
     setCoupleCode(savedCouple);
     coupleCodeRef.current = savedCouple;
 
-    // Auto-fill room if opened via notification tap
     const params = new URLSearchParams(window.location.search);
     const inviteRoom = params.get("room");
     if (inviteRoom) {
@@ -227,7 +359,6 @@ export default function SaathPlay() {
     }
   }, []);
 
-  // Trigger real Android/System Notification on partner's phone
   const triggerSystemNotification = async (title: string, body: string, targetRoom?: string) => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
     if (Notification.permission !== "granted") return;
@@ -246,9 +377,7 @@ export default function SaathPlay() {
         });
         return;
       }
-    } catch {
-      // Fallback to standard Notification
-    }
+    } catch {}
 
     new Notification(title, { body, icon: "/icon" });
   };
@@ -281,7 +410,6 @@ export default function SaathPlay() {
     }
   };
 
-  // Send Direct Alert / Invite to Partner even when they haven't joined the room yet!
   const sendOfflinePartnerAlert = (customMsg?: string) => {
     const msg = (customMsg || quickAlertMsg).trim();
     if (!msg) return;
@@ -303,35 +431,18 @@ export default function SaathPlay() {
     showToast("Partner ke phone par notification bhej diya gaya!");
   };
 
-  // Helper to send command to YouTube embed iframe via postMessage
-  const sendYouTubeCommand = (func: string, args: unknown[] = []) => {
-    const win = ytIframeRef.current?.contentWindow;
-    if (!win) return;
-    win.postMessage(JSON.stringify({ event: "command", func, args }), "*");
+  // Clear Partner Screen cleanly when partner stops sharing
+  const clearRemoteScreenView = () => {
+    if (remoteScreenRef.current) {
+      const oldStream = remoteScreenRef.current.srcObject as MediaStream | null;
+      oldStream?.getTracks().forEach((t) => t.stop());
+      remoteScreenRef.current.srcObject = null;
+      remoteScreenRef.current.load();
+    }
+    screenPeerRef.current?.close();
+    screenPeerRef.current = null;
+    setPartnerScreenActive(false);
   };
-
-  useEffect(() => {
-    const onWindowMessage = (event: MessageEvent) => {
-      if (typeof event.data !== "string") return;
-      try {
-        const parsed = JSON.parse(event.data);
-        if (parsed.event === "infoDelivery" && parsed.info) {
-          if (isRemoteAction.current || !socket || !roomIdRef.current) return;
-          const state = parsed.info.playerState;
-          const currentTime = parsed.info.currentTime || 0;
-          if (state === 1) {
-            socket.emit("video-action", { roomId: roomIdRef.current, type: "play", currentTime });
-          } else if (state === 2) {
-            socket.emit("video-action", { roomId: roomIdRef.current, type: "pause", currentTime });
-          }
-        }
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("message", onWindowMessage);
-    return () => window.removeEventListener("message", onWindowMessage);
-  }, [socket]);
 
   // Socket Connection & Handlers
   useEffect(() => {
@@ -376,8 +487,16 @@ export default function SaathPlay() {
       }
     });
 
-    // Video & Music Sync Handler
+    // Two-Way Video (YouTube + MP4 + Gallery Live Stream) & Music Sync Handler
     newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
+      // Handle Screen Share Stop Signal
+      if (data.type === "screen-stopped") {
+        clearRemoteScreenView();
+        showToast("Partner ne screen share band kar diya.");
+        return;
+      }
+
+      // Handle Music Sync Events
       if (data.type.startsWith("music-")) {
         const audio = audioRef.current;
         isRemoteMusicAction.current = true;
@@ -402,6 +521,7 @@ export default function SaathPlay() {
         return;
       }
 
+      // Handle Video Sync Events (YouTube + MP4 + Gallery Live Stream)
       isRemoteAction.current = true;
 
       if (data.type === "change-video" && data.url) {
@@ -411,33 +531,46 @@ export default function SaathPlay() {
         const parsed = parseMediaUrl(data.url);
         setMedia(parsed);
         showToast("Partner ne naya video lagaya hai!");
-      } else if (mediaRef.current.kind === "youtube") {
+      } else if (mediaRef.current.kind === "youtube" && ytPlayerRef.current) {
+        const player = ytPlayerRef.current;
         if (data.type === "play") {
-          sendYouTubeCommand("seekTo", [data.currentTime, true]);
-          sendYouTubeCommand("playVideo");
+          if (typeof player.getCurrentTime === "function" && Math.abs((player.getCurrentTime() || 0) - data.currentTime) > 1.5) {
+            player.seekTo(data.currentTime, true);
+          }
+          player.playVideo?.();
         } else if (data.type === "pause") {
-          sendYouTubeCommand("pauseVideo");
+          if (typeof player.seekTo === "function" && data.currentTime > 0) {
+            player.seekTo(data.currentTime, true);
+          }
+          player.pauseVideo?.();
         } else if (data.type === "seek") {
-          sendYouTubeCommand("seekTo", [data.currentTime, true]);
+          player.seekTo?.(data.currentTime, true);
+          lastYtTimeRef.current = data.currentTime;
         }
       } else if (mediaRef.current.kind === "video") {
         const video = videoRef.current;
-        if (video && !receivingLiveVideo) {
+        if (video) {
           if (data.type === "play") {
-            if (Math.abs(video.currentTime - data.currentTime) > 0.8) video.currentTime = data.currentTime;
+            if (!video.srcObject && Math.abs(video.currentTime - data.currentTime) > 0.8) {
+              video.currentTime = data.currentTime;
+            }
             video.play().catch(() => {});
           } else if (data.type === "pause") {
-            video.currentTime = data.currentTime;
+            if (!video.srcObject) {
+              video.currentTime = data.currentTime;
+            }
             video.pause();
           } else if (data.type === "seek") {
-            video.currentTime = data.currentTime;
+            if (!video.srcObject) {
+              video.currentTime = data.currentTime;
+            }
           }
         }
       }
 
       setTimeout(() => {
         isRemoteAction.current = false;
-      }, 600);
+      }, 650);
     });
 
     // WebRTC Signaling
@@ -509,7 +642,7 @@ export default function SaathPlay() {
       }
     );
 
-    // Silent Nudge + System Phone Notification (works even outside the room!)
+    // Silent Nudge + System Phone Notification
     newSocket.on("receive-nudge", (data: { message: string; inviteRoom?: string }) => {
       if (typeof navigator !== "undefined" && navigator.vibrate) {
         navigator.vibrate([250, 100, 250, 100, 300]);
@@ -526,7 +659,7 @@ export default function SaathPlay() {
       }
     });
 
-    // Chat, Media Sync Backup, Offline Alert, Snaps, Voice Notes & Reactions
+    // Chat, Media Sync Backup, Screen Stop Backup, Snaps, Voice Notes & Reactions
     newSocket.on(
       "receive-message",
       (
@@ -536,8 +669,14 @@ export default function SaathPlay() {
           syncMediaUrl?: string;
           offlineAlertText?: string;
           inviteRoom?: string;
+          screenStopped?: boolean;
         }
       ) => {
+        if (data.screenStopped) {
+          clearRemoteScreenView();
+          return;
+        }
+
         if (data.offlineAlertText) {
           if (data.inviteRoom && !roomIdRef.current) {
             setInputRoom(data.inviteRoom);
@@ -608,6 +747,17 @@ export default function SaathPlay() {
       }
     };
 
+    pc.onconnectionstatechange = () => {
+      if (
+        channel === "screen" &&
+        (pc.connectionState === "disconnected" ||
+          pc.connectionState === "failed" ||
+          pc.connectionState === "closed")
+      ) {
+        clearRemoteScreenView();
+      }
+    };
+
     pc.ontrack = (event) => {
       if (channel === "video") {
         setPartnerJoined(true);
@@ -627,9 +777,16 @@ export default function SaathPlay() {
         }
         showToast("Partner call par jud gaya hai!");
       } else {
+        setPartnerScreenActive(true);
+        const incomingStream = event.streams[0];
         if (remoteScreenRef.current) {
-          remoteScreenRef.current.srcObject = event.streams[0];
+          remoteScreenRef.current.srcObject = incomingStream;
+          remoteScreenRef.current.play().catch(() => {});
         }
+        incomingStream.getTracks().forEach((track) => {
+          track.onended = () => clearRemoteScreenView();
+        });
+        showToast("Partner ne apni screen share ki hai!");
       }
     };
 
@@ -741,8 +898,9 @@ export default function SaathPlay() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  // Emit Play, Pause & Seek for BOTH MP4 URLs AND Gallery Live Videos!
   const emitVideoEvent = (type: string, extraUrl?: string) => {
-    if (isRemoteAction.current || isStreamingLocal || receivingLiveVideo || !socket || !roomId) return;
+    if (isRemoteAction.current || !socket || !roomId) return;
     const currentTime = videoRef.current?.currentTime || 0;
     socket.emit("video-action", { roomId, type, currentTime, url: extraUrl });
   };
@@ -837,6 +995,7 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime });
   };
 
+  // Screen Share Start & Clean Stop
   const startScreenShare = async () => {
     try {
       if (!socket) return;
@@ -851,16 +1010,38 @@ export default function SaathPlay() {
       await pc.setLocalDescription(offer);
       socket.emit("webrtc-offer", { roomId: roomIdRef.current, offer, channel: "screen" });
 
-      stream.getVideoTracks()[0].onended = () => stopScreenShare();
+      stream.getTracks().forEach((track) => {
+        track.onended = () => stopScreenShare();
+      });
     } catch {
       showToast("Screen share cancel ya unsupported hai.");
     }
   };
 
   const stopScreenShare = () => {
-    localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localScreenStreamRef.current?.getTracks().forEach((t) => {
+      t.onended = null;
+      t.stop();
+    });
+    localScreenStreamRef.current = null;
     screenPeerRef.current?.close();
+    screenPeerRef.current = null;
     setIsSharingScreen(false);
+
+    // Immediately notify partner to clear & hide shared screen!
+    if (socket && roomIdRef.current) {
+      socket.emit("video-action", {
+        roomId: roomIdRef.current,
+        type: "screen-stopped",
+        currentTime: 0,
+      });
+      socket.emit("send-message", {
+        roomId: roomIdRef.current,
+        screenStopped: true,
+        time: "",
+      });
+    }
+    showToast("Screen share band kar diya gaya.");
   };
 
   const openInstantCamera = async (mode: "user" | "environment" = facingMode) => {
@@ -1018,7 +1199,6 @@ export default function SaathPlay() {
     setActiveReactionMsgId(null);
   };
 
-  // Send Nudge to BOTH current room AND partner's always-on Couple Channel
   const sendNudge = (msg: string) => {
     if (roomId) {
       socket?.emit("send-nudge", { roomId, message: msg, inviteRoom: roomId });
@@ -1210,7 +1390,6 @@ export default function SaathPlay() {
             </p>
           </div>
 
-          {/* Room Create / Join Box */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-5">
             <button
               onClick={createRoom}
@@ -1243,7 +1422,7 @@ export default function SaathPlay() {
             </div>
           </div>
 
-          {/* Always-On Partner Alert / Message Box (Works even when partner hasn't joined a room!) */}
+          {/* Always-On Partner Alert / Message Box */}
           <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-3.5">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
@@ -1404,13 +1583,9 @@ export default function SaathPlay() {
             {/* Main Video / YouTube / Web Player */}
             <div className="bg-black rounded-2xl overflow-hidden border border-neutral-800 shadow-xl">
               {media.kind === "youtube" ? (
-                <iframe
-                  key={media.id}
-                  ref={ytIframeRef}
-                  src={`https://www.youtube.com/embed/${media.id}?enablejsapi=1&autoplay=1&playsinline=1&rel=0`}
-                  allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-                  allowFullScreen
-                  className="w-full aspect-video bg-black border-0"
+                <div
+                  ref={ytHostRef}
+                  className="w-full aspect-video bg-black [&>iframe]:w-full [&>iframe]:h-full [&>iframe]:border-0"
                 />
               ) : media.kind === "iframe" ? (
                 <iframe
@@ -1479,10 +1654,10 @@ export default function SaathPlay() {
                 ) : (
                   <button
                     onClick={stopScreenShare}
-                    className="px-3.5 py-2 rounded-xl bg-red-600/20 text-red-400 border border-red-600/40 text-xs font-medium flex items-center gap-1.5"
+                    className="px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-medium flex items-center gap-1.5 animate-pulse"
                   >
                     <PhoneOff className="w-3.5 h-3.5" />
-                    Stop Share
+                    Stop Screen Share
                   </button>
                 )}
               </div>
@@ -1530,18 +1705,32 @@ export default function SaathPlay() {
               )}
             </div>
 
-            {/* Partner Screen Stream */}
+            {/* Partner Screen Stream (Only visible while partner is actively sharing!) */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
-              <p className="text-xs text-neutral-400 mb-2 flex items-center gap-1.5">
-                <Monitor className="w-3.5 h-3.5 text-sky-400" />
-                Partner Status: {partnerStatus}
-              </p>
-              <video
-                ref={remoteScreenRef}
-                autoPlay
-                playsInline
-                className="w-full max-h-52 rounded-xl bg-neutral-950 object-contain"
-              />
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-xs text-neutral-400 flex items-center gap-1.5">
+                  <Monitor className="w-3.5 h-3.5 text-sky-400" />
+                  Partner Status: {partnerStatus}
+                </p>
+                {partnerScreenActive && (
+                  <span className="text-[11px] bg-sky-500/20 text-sky-300 px-2 py-0.5 rounded-full flex items-center gap-1">
+                    <Radio className="w-3 h-3 animate-pulse" />
+                    Live Screen
+                  </span>
+                )}
+              </div>
+              {partnerScreenActive ? (
+                <video
+                  ref={remoteScreenRef}
+                  autoPlay
+                  playsInline
+                  className="w-full max-h-64 rounded-xl bg-black object-contain"
+                />
+              ) : (
+                <div className="w-full py-6 rounded-xl bg-neutral-950 border border-dashed border-neutral-800 text-center text-xs text-neutral-500">
+                  Partner abhi screen share nahi kar raha hai
+                </div>
+              )}
             </div>
           </div>
 
