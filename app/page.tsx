@@ -145,10 +145,11 @@ export default function SaathPlay() {
   const [partnerJoined, setPartnerJoined] = useState(false);
   const [partnerStatus, setPartnerStatus] = useState("Partner ka intezar...");
 
-  // Always-On Couple Channel & Phone Notification State
+  // Always-On Couple Channel & Collapsible "Private Room" Panel State
   const [coupleCode, setCoupleCode] = useState("");
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [quickAlertMsg, setQuickAlertMsg] = useState("Miss You ❤️ SaathPlay par aao!");
+  const [showPrivatePanel, setShowPrivatePanel] = useState(false);
 
   const defaultMp4 =
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
@@ -244,7 +245,6 @@ export default function SaathPlay() {
     mediaRef.current = media;
   }, [media]);
 
-  // Attach incoming partner screen stream as soon as the <video> mounts
   useEffect(() => {
     if (partnerScreenActive && remoteScreenRef.current && remoteScreenStreamRef.current) {
       remoteScreenRef.current.srcObject = remoteScreenStreamRef.current;
@@ -252,7 +252,6 @@ export default function SaathPlay() {
     }
   }, [partnerScreenActive]);
 
-  // Attach own screen stream preview as soon as <video> mounts
   useEffect(() => {
     if (isSharingScreen && localScreenPreviewRef.current && localScreenStreamRef.current) {
       localScreenPreviewRef.current.srcObject = localScreenStreamRef.current;
@@ -260,7 +259,6 @@ export default function SaathPlay() {
     }
   }, [isSharingScreen]);
 
-  // Cleanly stop any outgoing/incoming WebRTC local movie stream when switching media sources
   const resetMovieWebRTC = () => {
     localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
     localVideoStreamRef.current = null;
@@ -273,7 +271,6 @@ export default function SaathPlay() {
     }
   };
 
-  // Mark partner as present whenever any partner signal arrives
   const markPartnerPresent = () => {
     if (!partnerJoinedRef.current) {
       setPartnerJoined(true);
@@ -282,7 +279,6 @@ export default function SaathPlay() {
     }
   };
 
-  // Load Official YouTube IFrame API
   useEffect(() => {
     if (typeof window !== "undefined" && !window.YT) {
       const tag = document.createElement("script");
@@ -291,7 +287,6 @@ export default function SaathPlay() {
     }
   }, []);
 
-  // Two-Way YouTube Player Setup
   useEffect(() => {
     if (media.kind !== "youtube") {
       if (ytPlayerRef.current) {
@@ -361,7 +356,6 @@ export default function SaathPlay() {
     };
   }, [media, socket]);
 
-  // Detect YouTube manual seek
   useEffect(() => {
     if (media.kind !== "youtube" || !socket) return;
     const interval = setInterval(() => {
@@ -381,7 +375,6 @@ export default function SaathPlay() {
     return () => clearInterval(interval);
   }, [media.kind, socket]);
 
-  // Register Service Worker & Restore Saved Couple Channel on Startup
   useEffect(() => {
     if (typeof window === "undefined") return;
 
@@ -476,7 +469,6 @@ export default function SaathPlay() {
     showToast("Partner ke phone par notification bhej diya gaya!");
   };
 
-  // Clear Partner Screen cleanly & notify user when partner cuts screen share
   const clearRemoteScreenView = (notifyCut = false) => {
     if (remoteScreenStreamRef.current) {
       remoteScreenStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -497,7 +489,6 @@ export default function SaathPlay() {
     });
   };
 
-  // Socket Connection & Handlers
   useEffect(() => {
     const newSocket = io(SERVER_URL, { transports: ["websocket", "polling"] });
     setSocket(newSocket);
@@ -547,7 +538,6 @@ export default function SaathPlay() {
       }
     });
 
-    // Two-Way Video & Music Sync Handler
     newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
       if (!joinedRef.current) return;
       markPartnerPresent();
@@ -630,7 +620,6 @@ export default function SaathPlay() {
       }, 650);
     });
 
-    // WebRTC Signaling
     newSocket.on(
       "webrtc-offer",
       async (payload: { offer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
@@ -708,7 +697,6 @@ export default function SaathPlay() {
       }
     );
 
-    // Silent Nudge + System Phone Notification
     newSocket.on("receive-nudge", (data: { message: string; inviteRoom?: string }) => {
       if (typeof navigator !== "undefined" && navigator.vibrate) {
         navigator.vibrate([250, 100, 250, 100, 300]);
@@ -725,7 +713,6 @@ export default function SaathPlay() {
       }
     });
 
-    // Chat, Media Sync Backup, Screen Stop Backup, Snaps, Voice Notes & Reactions
     newSocket.on(
       "receive-message",
       (
@@ -1076,7 +1063,6 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime });
   };
 
-  // Start Screen Share (Visible immediately to partner + shows your live preview)
   const startScreenShare = async () => {
     try {
       if (!socket) return;
@@ -1095,7 +1081,6 @@ export default function SaathPlay() {
     }
   };
 
-  // Cut Screen Share & immediately tell partner's screen to hide it
   const stopScreenShare = () => {
     localScreenStreamRef.current?.getTracks().forEach((t) => {
       t.onended = null;
@@ -1503,57 +1488,70 @@ export default function SaathPlay() {
             </div>
           </div>
 
-          {/* Always-On Partner Alert / Message Box */}
-          <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-3.5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
-                <BellRing className="w-4 h-4 text-rose-500" />
-                Partner ko Direct Notification Bhejo
-              </h3>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-neutral-400">Couple ID:</span>
-                <input
-                  type="text"
-                  value={coupleCode}
-                  onChange={(e) => handleSaveCoupleCode(e.target.value)}
-                  className="w-20 px-2 py-0.5 rounded bg-neutral-950 border border-neutral-700 text-xs font-mono text-center text-rose-400 uppercase"
-                />
-              </div>
-            </div>
-            <p className="text-xs text-neutral-400">
-              Partner room mein na bhi ho tab bhi uske phone par turant notification aur vibration jayegi:
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {["Miss You ❤️", "SaathPlay par aao!", "Movie dekhein? 🎬", "Free ho toh call karo 📞"].map(
-                (preset) => (
+          {/* Clean "Private Room" Button (Opens Direct Notification & Couple ID Panel on Tap) */}
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={() => setShowPrivatePanel((prev) => !prev)}
+              className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-sm font-medium text-neutral-200 transition flex items-center justify-center gap-2"
+            >
+              <Heart className="w-4 h-4 text-rose-500" />
+              <span>Private Room</span>
+            </button>
+
+            {showPrivatePanel && (
+              <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
+                    <BellRing className="w-4 h-4 text-rose-500" />
+                    Partner ko Direct Notification Bhejo
+                  </h3>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-neutral-400">Couple ID:</span>
+                    <input
+                      type="text"
+                      value={coupleCode}
+                      onChange={(e) => handleSaveCoupleCode(e.target.value)}
+                      className="w-20 px-2 py-0.5 rounded bg-neutral-950 border border-neutral-700 text-xs font-mono text-center text-rose-400 uppercase"
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-neutral-400">
+                  Partner room mein na bhi ho tab bhi uske phone par turant notification aur vibration jayegi:
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {["Miss You ❤️", "SaathPlay par aao!", "Movie dekhein? 🎬", "Free ho toh call karo 📞"].map(
+                    (preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => sendOfflinePartnerAlert(preset)}
+                        className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-rose-600/30 text-xs transition"
+                      >
+                        {preset}
+                      </button>
+                    )
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Apna message likho..."
+                    value={quickAlertMsg}
+                    onChange={(e) => setQuickAlertMsg(e.target.value)}
+                    className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                  />
                   <button
-                    key={preset}
                     type="button"
-                    onClick={() => sendOfflinePartnerAlert(preset)}
-                    className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-rose-600/30 text-xs transition"
+                    onClick={() => sendOfflinePartnerAlert()}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium flex items-center gap-1"
                   >
-                    {preset}
+                    <Send className="w-3.5 h-3.5" />
+                    Notify
                   </button>
-                )
-              )}
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                placeholder="Apna message likho..."
-                value={quickAlertMsg}
-                onChange={(e) => setQuickAlertMsg(e.target.value)}
-                className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
-              />
-              <button
-                type="button"
-                onClick={() => sendOfflinePartnerAlert()}
-                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium flex items-center gap-1"
-              >
-                <Send className="w-3.5 h-3.5" />
-                Notify
-              </button>
-            </div>
+                </div>
+              </div>
+            )}
           </div>
         </main>
       ) : (
