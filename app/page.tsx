@@ -333,7 +333,7 @@ export default function SaathPlay() {
         const parsed: PrivateAccount = JSON.parse(savedAcc);
         setAccount(parsed);
         accountRef.current = parsed;
-        setAuthName(parsed.name);
+       
         setAuthView("login");
       } else {
         setAuthView("register");
