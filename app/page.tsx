@@ -5,6 +5,7 @@ import {
   Play,
   Users,
   Video,
+  VideoOff,
   Monitor,
   Heart,
   Image as ImageIcon,
@@ -16,9 +17,157 @@ import {
   WifiOff,
   PhoneOff,
   Radio,
+  Phone,
+  Mic,
+  MicOff,
+  Camera,
+  Music,
+  Film,
+  X,
+  SwitchCamera,
 } from "lucide-react";
 
 const SERVER_URL = "https://saathplay-server.onrender.com";
+
+type ParsedMedia =
+  | { kind: "youtube"; id: string }
+  | { kind: "iframe"; src: string; label: string }
+  | { kind: "video"; src: string };
+
+function parseMediaUrl(raw: string): ParsedMedia {
+  const url = raw.trim();
+
+  // YouTube (watch, youtu.be, shorts, live, embed)
+  const ytMatch = url.match(
+    /(?:youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
+  );
+  if (ytMatch) return { kind: "youtube", id: ytMatch[1] };
+
+  // Vimeo
+  const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+  if (vimeoMatch) {
+    return {
+      kind: "iframe",
+      src: `https://player.vimeo.com/video/${vimeoMatch[1]}?autoplay=1`,
+      label: "Vimeo",
+    };
+  }
+
+  // Dailymotion
+  const dmMatch = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/);
+  if (dmMatch) {
+    return {
+      kind: "iframe",
+      src: `https://www.dailymotion.com/embed/video/${dmMatch[1]}?autoplay=1`,
+      label: "Dailymotion",
+    };
+  }
+
+  // Google Drive video share link
+  const driveMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (driveMatch) {
+    return {
+      kind: "iframe",
+      src: `https://drive.google.com/file/d/${driveMatch[1]}/preview`,
+      label: "Google Drive",
+    };
+  }
+
+  // Direct video files (.mp4, .webm, .ogg, .m3u8, etc.)
+  if (/\.(mp4|webm|ogg|mov|m3u8)(\?.*)?$/i.test(url) || url.startsWith("blob:")) {
+    return { kind: "video", src: url };
+  }
+
+  // Any other embeddable web player link
+  return { kind: "iframe", src: url, label: "Web Player" };
+}
+
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        elementId: string | HTMLElement,
+        options: {
+          videoId: string;
+          playerVars?: Record<string, number | string>;
+          events?: {
+            onStateChange?: (event: { data: number; target: YTPlayer }) => void;
+          };
+        }
+      ) => YTPlayer;
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+interface YTPlayer {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  loadVideoById: (videoId: string) => void;
+  destroy: () => void;
+}
+
+interface ChatMessage {
+  id: string;
+  sender: string;
+  text?: string;
+  image?: string;
+  video?: string;
+  audio?: string;
+  isSnap?: boolean;
+  filterName?: string;
+  reactions?: string[];
+  time: string;
+}
+
+const CAMERA_FILTERS = [
+  {
+    id: "normal",
+    name: "Normal",
+    css: "none",
+    overlay: "none",
+  },
+  {
+    id: "glow",
+    name: "Soft Glow",
+    css: "brightness(1.12) contrast(1.04) saturate(1.18)",
+    overlay: "none",
+  },
+  {
+    id: "rose",
+    name: "Warm Rose",
+    css: "sepia(0.18) saturate(1.35) brightness(1.06) hue-rotate(-12deg)",
+    overlay: "hearts",
+  },
+  {
+    id: "love",
+    name: "Love Frame",
+    css: "brightness(1.08) saturate(1.2)",
+    overlay: "loveframe",
+  },
+  {
+    id: "cool",
+    name: "Cool Blue",
+    css: "contrast(1.08) saturate(1.15) hue-rotate(14deg) brightness(1.03)",
+    overlay: "none",
+  },
+  {
+    id: "vintage",
+    name: "Vintage",
+    css: "sepia(0.45) contrast(1.12) brightness(0.96)",
+    overlay: "none",
+  },
+  {
+    id: "bw",
+    name: "B&W Noir",
+    css: "grayscale(1) contrast(1.22)",
+    overlay: "none",
+  },
+];
+
+const QUICK_REACTIONS = ["❤️", "😍", "😂", "🔥", "😢", "👍"];
 
 export default function SaathPlay() {
   const [socket, setSocket] = useState<Socket | null>(null);
@@ -29,19 +178,24 @@ export default function SaathPlay() {
   const [copied, setCopied] = useState(false);
   const [partnerStatus, setPartnerStatus] = useState("Partner ka intezar...");
 
-  // Video & Live Stream State
-  const [videoUrl, setVideoUrl] = useState(
-    "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
-  );
+  // Media Player State (MP4, YouTube, Vimeo, Drive, Web)
+  const [media, setMedia] = useState<ParsedMedia>({
+    kind: "video",
+    src: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+  });
   const [urlInput, setUrlInput] = useState("");
   const [isStreamingLocal, setIsStreamingLocal] = useState(false);
   const [receivingLiveVideo, setReceivingLiveVideo] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayer | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const isRemoteAction = useRef(false);
   const roomIdRef = useRef("");
+  const mediaRef = useRef<ParsedMedia>(media);
+  const lastYtTimeRef = useRef<number>(0);
 
-  // WebRTC Refs
+  // WebRTC Refs (Movie Stream, Screen Share, Live Voice/Video Call)
   const videoPeerRef = useRef<RTCPeerConnection | null>(null);
   const localVideoStreamRef = useRef<MediaStream | null>(null);
 
@@ -50,21 +204,120 @@ export default function SaathPlay() {
   const screenPeerRef = useRef<RTCPeerConnection | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
 
-  // Nudge & Chat State
+  // Voice & Video Call State (works simultaneously while watching movies!)
+  const [callMode, setCallMode] = useState<"none" | "audio" | "video">("none");
+  const [micMuted, setMicMuted] = useState(false);
+  const [camOff, setCamOff] = useState(false);
+  const [partnerInCall, setPartnerInCall] = useState(false);
+  const callPeerRef = useRef<RTCPeerConnection | null>(null);
+  const localCallStreamRef = useRef<MediaStream | null>(null);
+  const localCallVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteCallVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  // Together Music Player State
+  const [musicUrl, setMusicUrl] = useState("");
+  const [musicInput, setMusicInput] = useState("");
+  const [showMusicBar, setShowMusicBar] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const isRemoteMusicAction = useRef(false);
+
+  // Instant Camera Snap + Face/Mood Filters State
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
+  const [selectedFilterId, setSelectedFilterId] = useState("glow");
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+
+  // Voice Note Recorder State
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
+  // Nudge, Chat & Reaction Picker State
   const [nudgeAlert, setNudgeAlert] = useState<string | null>(null);
-  const [messages, setMessages] = useState<
-    { sender: string; text?: string; image?: string; time: string }[]
-  >([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatText, setChatText] = useState("");
+  const [activeReactionMsgId, setActiveReactionMsgId] = useState<string | null>(null);
+
+  const activeFilter =
+    CAMERA_FILTERS.find((f) => f.id === selectedFilterId) || CAMERA_FILTERS[0];
 
   useEffect(() => {
     roomIdRef.current = roomId;
   }, [roomId]);
 
   useEffect(() => {
-    const newSocket = io(SERVER_URL, {
-      transports: ["websocket", "polling"],
-    });
+    mediaRef.current = media;
+  }, [media]);
+
+  // Load YouTube IFrame API
+  useEffect(() => {
+    if (typeof window !== "undefined" && !window.YT) {
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.body.appendChild(tag);
+    }
+  }, []);
+
+  // YouTube Player Lifecycle
+  useEffect(() => {
+    if (media.kind !== "youtube") {
+      if (ytPlayerRef.current) {
+        ytPlayerRef.current.destroy();
+        ytPlayerRef.current = null;
+      }
+      return;
+    }
+
+    const ytId = media.id;
+    const createPlayer = () => {
+      if (!window.YT || !window.YT.Player || !ytContainerRef.current) return;
+      if (ytPlayerRef.current) {
+        ytPlayerRef.current.loadVideoById(ytId);
+        return;
+      }
+
+      ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
+        videoId: ytId,
+        playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1 },
+        events: {
+          onStateChange: (event) => {
+            if (isRemoteAction.current || !socket || !roomIdRef.current) return;
+            const currentTime = event.target.getCurrentTime() || 0;
+            lastYtTimeRef.current = currentTime;
+
+            if (event.data === 1) {
+              socket.emit("video-action", { roomId: roomIdRef.current, type: "play", currentTime });
+            } else if (event.data === 2) {
+              socket.emit("video-action", { roomId: roomIdRef.current, type: "pause", currentTime });
+            }
+          },
+        },
+      });
+    };
+
+    if (window.YT && window.YT.Player) createPlayer();
+    else window.onYouTubeIframeAPIReady = createPlayer;
+  }, [media, socket]);
+
+  // Detect YouTube manual seek
+  useEffect(() => {
+    if (media.kind !== "youtube" || !socket) return;
+    const interval = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player || typeof player.getCurrentTime !== "function" || isRemoteAction.current) return;
+      const now = player.getCurrentTime();
+      if (Math.abs(now - lastYtTimeRef.current) > 2.2) {
+        socket.emit("video-action", { roomId: roomIdRef.current, type: "seek", currentTime: now });
+      }
+      lastYtTimeRef.current = now;
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [media.kind, socket]);
+
+  // Socket Connection & Handlers
+  useEffect(() => {
+    const newSocket = io(SERVER_URL, { transports: ["websocket", "polling"] });
     setSocket(newSocket);
 
     newSocket.on("connect", () => setConnected(true));
@@ -78,34 +331,78 @@ export default function SaathPlay() {
       }
     });
 
-    // Online URL Video Sync
+    // Video & Music Sync Handler
     newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
-      const video = videoRef.current;
-      if (!video || receivingLiveVideo) return;
+      // Handle Music Sync Events
+      if (data.type.startsWith("music-")) {
+        const audio = audioRef.current;
+        isRemoteMusicAction.current = true;
+        if (data.type === "music-load" && data.url) {
+          setMusicUrl(data.url);
+          setShowMusicBar(true);
+          showToast("Partner ne saath sunne ke liye music lagaya!");
+        } else if (audio) {
+          if (data.type === "music-play") {
+            if (Math.abs(audio.currentTime - data.currentTime) > 1) audio.currentTime = data.currentTime;
+            audio.play().catch(() => {});
+          } else if (data.type === "music-pause") {
+            audio.currentTime = data.currentTime;
+            audio.pause();
+          } else if (data.type === "music-seek") {
+            audio.currentTime = data.currentTime;
+          }
+        }
+        setTimeout(() => {
+          isRemoteMusicAction.current = false;
+        }, 400);
+        return;
+      }
+
+      // Handle Video Sync Events
       isRemoteAction.current = true;
 
       if (data.type === "change-video" && data.url) {
         setReceivingLiveVideo(false);
-        video.srcObject = null;
-        setVideoUrl(data.url);
-      } else if (data.type === "play") {
-        if (Math.abs(video.currentTime - data.currentTime) > 0.8) {
-          video.currentTime = data.currentTime;
+        setIsStreamingLocal(false);
+        if (videoRef.current) videoRef.current.srcObject = null;
+        const parsed = parseMediaUrl(data.url);
+        setMedia(parsed);
+        showToast("Partner ne naya video lagaya hai!");
+      } else if (mediaRef.current.kind === "youtube" && ytPlayerRef.current) {
+        const player = ytPlayerRef.current;
+        if (data.type === "play") {
+          if (Math.abs((player.getCurrentTime() || 0) - data.currentTime) > 1.5) {
+            player.seekTo(data.currentTime, true);
+          }
+          player.playVideo();
+        } else if (data.type === "pause") {
+          player.seekTo(data.currentTime, true);
+          player.pauseVideo();
+        } else if (data.type === "seek") {
+          player.seekTo(data.currentTime, true);
+          lastYtTimeRef.current = data.currentTime;
         }
-        video.play().catch(() => {});
-      } else if (data.type === "pause") {
-        video.currentTime = data.currentTime;
-        video.pause();
-      } else if (data.type === "seek") {
-        video.currentTime = data.currentTime;
+      } else if (mediaRef.current.kind === "video") {
+        const video = videoRef.current;
+        if (video && !receivingLiveVideo) {
+          if (data.type === "play") {
+            if (Math.abs(video.currentTime - data.currentTime) > 0.8) video.currentTime = data.currentTime;
+            video.play().catch(() => {});
+          } else if (data.type === "pause") {
+            video.currentTime = data.currentTime;
+            video.pause();
+          } else if (data.type === "seek") {
+            video.currentTime = data.currentTime;
+          }
+        }
       }
 
       setTimeout(() => {
         isRemoteAction.current = false;
-      }, 400);
+      }, 600);
     });
 
-    // WebRTC Signaling (Handles both Local Video Broadcast & Screen Share)
+    // WebRTC Signaling (Movie Broadcast, Screen Share & Live Voice/Video Call)
     newSocket.on(
       "webrtc-offer",
       async (payload: { offer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
@@ -113,14 +410,30 @@ export default function SaathPlay() {
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
 
         const pc = setupPeer(newSocket, roomIdRef.current, channel);
+
+        if (channel === "call") {
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            localCallStreamRef.current = stream;
+            setCallMode("video");
+            if (localCallVideoRef.current) localCallVideoRef.current.srcObject = stream;
+            stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+          } catch {
+            try {
+              const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
+              localCallStreamRef.current = audioOnly;
+              setCallMode("audio");
+              audioOnly.getTracks().forEach((track) => pc.addTrack(track, audioOnly));
+            } catch {
+              showToast("Call ke liye Mic/Camera permission allow karo.");
+            }
+          }
+        }
+
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        newSocket.emit("webrtc-answer", {
-          roomId: roomIdRef.current,
-          answer,
-          channel,
-        });
+        newSocket.emit("webrtc-answer", { roomId: roomIdRef.current, answer, channel });
       }
     );
 
@@ -129,7 +442,12 @@ export default function SaathPlay() {
       async (payload: { answer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
         const answer = "answer" in payload ? payload.answer : payload;
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
-        const targetPeer = channel === "video" ? videoPeerRef.current : screenPeerRef.current;
+        const targetPeer =
+          channel === "video"
+            ? videoPeerRef.current
+            : channel === "call"
+            ? callPeerRef.current
+            : screenPeerRef.current;
         if (targetPeer) {
           await targetPeer.setRemoteDescription(new RTCSessionDescription(answer));
         }
@@ -141,11 +459,14 @@ export default function SaathPlay() {
       async (payload: { candidate: RTCIceCandidateInit; channel?: string } | RTCIceCandidateInit) => {
         const candidate = "candidate" in payload ? payload.candidate : payload;
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
-        const targetPeer = channel === "video" ? videoPeerRef.current : screenPeerRef.current;
+        const targetPeer =
+          channel === "video"
+            ? videoPeerRef.current
+            : channel === "call"
+            ? callPeerRef.current
+            : screenPeerRef.current;
         if (targetPeer && candidate) {
-          await targetPeer
-            .addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit))
-            .catch(() => {});
+          await targetPeer.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit)).catch(() => {});
         }
       }
     );
@@ -158,10 +479,31 @@ export default function SaathPlay() {
       showToast(data.message || "Partner ne tumhe yaad kiya!");
     });
 
-    // Chat & Photo Transfer
-    newSocket.on("receive-message", (data: { text?: string; image?: string; time: string }) => {
-      setMessages((prev) => [...prev, { sender: "Partner", ...data }]);
-    });
+    // Chat, Photo, Video, Snap, Voice Note & Reactions
+    newSocket.on(
+      "receive-message",
+      (data: Omit<ChatMessage, "sender"> & { reactionTargetId?: string; emoji?: string }) => {
+        if (data.reactionTargetId && data.emoji) {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === data.reactionTargetId
+                ? {
+                    ...msg,
+                    reactions: Array.from(new Set([...(msg.reactions || []), data.emoji!])),
+                  }
+                : msg
+            )
+          );
+          showToast(`Partner ne react kiya ${data.emoji}`);
+          return;
+        }
+
+        const msgId = data.id || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        setMessages((prev) => [...prev, { ...data, id: msgId, sender: "Partner", reactions: [] }]);
+        if (data.isSnap) showToast("Partner ne live filter snap bheja!");
+        else if (data.audio) showToast("Partner ne voice note bheja!");
+      }
+    );
 
     return () => {
       newSocket.disconnect();
@@ -178,22 +520,26 @@ export default function SaathPlay() {
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        sock.emit("webrtc-ice", {
-          roomId: activeRoom,
-          candidate: event.candidate,
-          channel,
-        });
+        sock.emit("webrtc-ice", { roomId: activeRoom, candidate: event.candidate, channel });
       }
     };
 
     pc.ontrack = (event) => {
       if (channel === "video") {
+        setMedia({ kind: "video", src: "" });
         setReceivingLiveVideo(true);
         if (videoRef.current) {
           videoRef.current.srcObject = event.streams[0];
           videoRef.current.play().catch(() => {});
         }
         showToast("Partner apna video live dikha raha hai!");
+      } else if (channel === "call") {
+        setPartnerInCall(true);
+        if (remoteCallVideoRef.current) {
+          remoteCallVideoRef.current.srcObject = event.streams[0];
+          remoteCallVideoRef.current.play().catch(() => {});
+        }
+        showToast("Partner call par jud gaya hai!");
       } else {
         if (remoteScreenRef.current) {
           remoteScreenRef.current.srcObject = event.streams[0];
@@ -204,6 +550,9 @@ export default function SaathPlay() {
     if (channel === "video") {
       videoPeerRef.current?.close();
       videoPeerRef.current = pc;
+    } else if (channel === "call") {
+      callPeerRef.current?.close();
+      callPeerRef.current = pc;
     } else {
       screenPeerRef.current?.close();
       screenPeerRef.current = pc;
@@ -212,16 +561,65 @@ export default function SaathPlay() {
     return pc;
   };
 
-  const startLiveVideoBroadcast = async (
-    sock: Socket,
-    activeRoom: string,
-    stream: MediaStream
-  ) => {
+  const startLiveVideoBroadcast = async (sock: Socket, activeRoom: string, stream: MediaStream) => {
     const pc = setupPeer(sock, activeRoom, "video");
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     sock.emit("webrtc-offer", { roomId: activeRoom, offer, channel: "video" });
+  };
+
+  // Start Voice Call or Video Call (VC)
+  const startCall = async (mode: "audio" | "video") => {
+    if (!socket || !roomIdRef.current) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: mode === "video",
+      });
+      localCallStreamRef.current = stream;
+      setCallMode(mode);
+      setMicMuted(false);
+      setCamOff(mode === "audio");
+
+      if (mode === "video" && localCallVideoRef.current) {
+        localCallVideoRef.current.srcObject = stream;
+      }
+
+      const pc = setupPeer(socket, roomIdRef.current, "call");
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit("webrtc-offer", { roomId: roomIdRef.current, offer, channel: "call" });
+      showToast(mode === "video" ? "Video Call connect ho rahi hai..." : "Voice Call connect ho rahi hai...");
+    } catch {
+      showToast("Camera/Mic permission allow karo.");
+    }
+  };
+
+  const toggleMic = () => {
+    const stream = localCallStreamRef.current;
+    if (!stream) return;
+    stream.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
+    setMicMuted((prev) => !prev);
+  };
+
+  const toggleCam = () => {
+    const stream = localCallStreamRef.current;
+    if (!stream) return;
+    stream.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
+    setCamOff((prev) => !prev);
+  };
+
+  const endCall = () => {
+    localCallStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localCallStreamRef.current = null;
+    callPeerRef.current?.close();
+    callPeerRef.current = null;
+    setCallMode("none");
+    setPartnerInCall(false);
+    showToast("Call disconnect ho gayi.");
   };
 
   const showToast = (msg: string) => {
@@ -254,68 +652,103 @@ export default function SaathPlay() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Online MP4 Link Loader
+  // Online Video Link Loader (YouTube, Vimeo, Dailymotion, Drive, MP4, Web)
   const emitVideoEvent = (type: string, extraUrl?: string) => {
-    if (isRemoteAction.current || isStreamingLocal || receivingLiveVideo || !socket || !roomId)
-      return;
+    if (isRemoteAction.current || isStreamingLocal || receivingLiveVideo || !socket || !roomId) return;
     const currentTime = videoRef.current?.currentTime || 0;
     socket.emit("video-action", { roomId, type, currentTime, url: extraUrl });
   };
 
   const handleLoadNewVideo = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
+    const cleanUrl = urlInput.trim();
+    if (!cleanUrl) return;
+
     setIsStreamingLocal(false);
     setReceivingLiveVideo(false);
     if (videoRef.current) videoRef.current.srcObject = null;
-    setVideoUrl(urlInput.trim());
-    emitVideoEvent("change-video", urlInput.trim());
+
+    const parsed = parseMediaUrl(cleanUrl);
+    setMedia(parsed);
+
+    if (socket && roomId) {
+      socket.emit("video-action", { roomId, type: "change-video", currentTime: 0, url: cleanUrl });
+    }
     setUrlInput("");
   };
 
-  // Local Video File -> Auto Live Stream to Partner!
+  // Local Movie File -> Live Stream to Partner
   const handleLocalVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !videoRef.current || !socket) return;
+    if (!file || !socket) return;
 
     setReceivingLiveVideo(false);
-    videoRef.current.srcObject = null;
     const localBlob = URL.createObjectURL(file);
-    setVideoUrl(localBlob);
+    setMedia({ kind: "video", src: localBlob });
 
-    videoRef.current.onloadeddata = async () => {
-      try {
-        const vidEl = videoRef.current as HTMLVideoElement & {
-          captureStream?: () => MediaStream;
-          mozCaptureStream?: () => MediaStream;
-        };
-        const stream = vidEl.captureStream
-          ? vidEl.captureStream()
-          : vidEl.mozCaptureStream
-          ? vidEl.mozCaptureStream()
-          : null;
+    setTimeout(() => {
+      if (!videoRef.current) return;
+      videoRef.current.srcObject = null;
 
-        if (stream) {
-          localVideoStreamRef.current = stream;
-          setIsStreamingLocal(true);
-          await vidEl.play().catch(() => {});
-          await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
-          showToast("Video seedha partner ke screen par live stream ho raha hai!");
+      videoRef.current.onloadeddata = async () => {
+        try {
+          const vidEl = videoRef.current as HTMLVideoElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          };
+          const stream = vidEl.captureStream
+            ? vidEl.captureStream()
+            : vidEl.mozCaptureStream
+            ? vidEl.mozCaptureStream()
+            : null;
+
+          if (stream) {
+            localVideoStreamRef.current = stream;
+            setIsStreamingLocal(true);
+            await vidEl.play().catch(() => {});
+            await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
+            showToast("Video seedha partner ke screen par live stream ho raha hai!");
+          }
+        } catch {
+          showToast("Live stream shuru karne ke liye video Play dabao.");
         }
-      } catch {
-        showToast("Live stream shuru karne ke liye video Play dabao.");
-      }
+      };
+    }, 50);
+  };
+
+  // Together Music Player Controls
+  const handleLoadMusic = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = musicInput.trim();
+    if (!clean) return;
+    setMusicUrl(clean);
+    setMusicInput("");
+    socket?.emit("video-action", { roomId, type: "music-load", currentTime: 0, url: clean });
+  };
+
+  const handleLocalMusicFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      setMusicUrl(dataUrl);
+      socket?.emit("video-action", { roomId, type: "music-load", currentTime: 0, url: dataUrl });
     };
+    reader.readAsDataURL(file);
+  };
+
+  const emitMusicEvent = (type: string) => {
+    if (isRemoteMusicAction.current || !socket || !roomId) return;
+    const currentTime = audioRef.current?.currentTime || 0;
+    socket.emit("video-action", { roomId, type, currentTime });
   };
 
   // Screen Share
   const startScreenShare = async () => {
     try {
       if (!socket) return;
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: true,
-      });
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
       localScreenStreamRef.current = stream;
       setIsSharingScreen(true);
 
@@ -338,7 +771,167 @@ export default function SaathPlay() {
     setIsSharingScreen(false);
   };
 
-  // Silent Nudge & Chat
+  // Instant Live Camera Snap + Filters
+  const openInstantCamera = async (mode: "user" | "environment" = facingMode) => {
+    try {
+      cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: mode },
+        audio: false,
+      });
+      cameraStreamRef.current = stream;
+      setCameraOpen(true);
+      setTimeout(() => {
+        if (cameraVideoRef.current) {
+          cameraVideoRef.current.srcObject = stream;
+          cameraVideoRef.current.play().catch(() => {});
+        }
+      }, 50);
+    } catch {
+      showToast("Camera permission allow karo.");
+    }
+  };
+
+  const flipInstantCamera = () => {
+    const next = facingMode === "user" ? "environment" : "user";
+    setFacingMode(next);
+    openInstantCamera(next);
+  };
+
+  const closeInstantCamera = () => {
+    cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
+    cameraStreamRef.current = null;
+    setCameraOpen(false);
+  };
+
+  const captureAndSendSnap = () => {
+    const vid = cameraVideoRef.current;
+    if (!vid) return;
+    const w = vid.videoWidth || 640;
+    const h = vid.videoHeight || 480;
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    // Apply selected Snapchat-style color filter to captured photo
+    ctx.filter = activeFilter.css;
+    if (facingMode === "user") {
+      ctx.save();
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(vid, 0, 0, w, h);
+      ctx.restore();
+    } else {
+      ctx.drawImage(vid, 0, 0, w, h);
+    }
+    ctx.filter = "none";
+
+    // Draw Snapchat-style AR Overlays (Hearts / Love Frame)
+    if (activeFilter.overlay === "hearts") {
+      ctx.font = `${Math.round(w * 0.08)}px sans-serif`;
+      ctx.fillText("💖", w * 0.08, h * 0.14);
+      ctx.fillText("✨", w * 0.8, h * 0.16);
+      ctx.fillText("💕", w * 0.78, h * 0.88);
+    } else if (activeFilter.overlay === "loveframe") {
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = Math.round(w * 0.025);
+      ctx.strokeRect(12, 12, w - 24, h - 24);
+      ctx.fillStyle = "rgba(244, 63, 94, 0.88)";
+      ctx.fillRect(24, h - 72, 230, 44);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 20px sans-serif";
+      ctx.fillText("❤️ SaathPlay Live", 40, h - 43);
+    }
+
+    const base64 = canvas.toDataURL("image/jpeg", 0.82);
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    socket?.emit("send-message", {
+      id: msgId,
+      roomId,
+      image: base64,
+      isSnap: true,
+      filterName: activeFilter.name,
+      time,
+    });
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: msgId,
+        sender: "You",
+        image: base64,
+        isSnap: true,
+        filterName: activeFilter.name,
+        reactions: [],
+        time,
+      },
+    ]);
+    closeInstantCamera();
+    showToast(`${activeFilter.name} snap partner ko bhej diya!`);
+  };
+
+  // Voice Note Recording
+  const toggleVoiceRecording = async () => {
+    if (isRecordingVoice && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecordingVoice(false);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
+        const reader = new FileReader();
+        reader.onload = () => {
+          const base64 = reader.result as string;
+          const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          socket?.emit("send-message", { id: msgId, roomId, audio: base64, time });
+          setMessages((prev) => [...prev, { id: msgId, sender: "You", audio: base64, reactions: [], time }]);
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecordingVoice(true);
+      showToast("Voice note record ho raha hai... dubara dabao bhejne ke liye");
+    } catch {
+      showToast("Mic permission allow karo.");
+    }
+  };
+
+  // React to any Photo, Snap, Video, Voice Note or Message
+  const handleReactToMessage = (targetId: string, emoji: string) => {
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === targetId
+          ? { ...msg, reactions: Array.from(new Set([...(msg.reactions || []), emoji])) }
+          : msg
+      )
+    );
+    socket?.emit("send-message", {
+      roomId,
+      reactionTargetId: targetId,
+      emoji,
+      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    });
+    setActiveReactionMsgId(null);
+  };
+
+  // Silent Nudge, Chat, Photo & Video Transfer
   const sendNudge = (msg: string) => {
     socket?.emit("send-nudge", { roomId, message: msg });
     showToast("Nudge bhej diya gaya!");
@@ -348,8 +941,9 @@ export default function SaathPlay() {
     e.preventDefault();
     if (!chatText.trim()) return;
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    socket?.emit("send-message", { roomId, text: chatText, time });
-    setMessages((prev) => [...prev, { sender: "You", text: chatText, time }]);
+    const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    socket?.emit("send-message", { id: msgId, roomId, text: chatText, time });
+    setMessages((prev) => [...prev, { id: msgId, sender: "You", text: chatText, reactions: [], time }]);
     setChatText("");
   };
 
@@ -360,8 +954,27 @@ export default function SaathPlay() {
     reader.onload = () => {
       const base64 = reader.result as string;
       const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      socket?.emit("send-message", { roomId, image: base64, time });
-      setMessages((prev) => [...prev, { sender: "You", image: base64, time }]);
+      const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      socket?.emit("send-message", { id: msgId, roomId, image: base64, time });
+      setMessages((prev) => [...prev, { id: msgId, sender: "You", image: base64, reactions: [], time }]);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleChatVideoShare = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      showToast("Chat video 15MB se chota rakho (badi movie upar Live Dikhao se chalao).");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const base64 = reader.result as string;
+      const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      socket?.emit("send-message", { id: msgId, roomId, video: base64, time });
+      setMessages((prev) => [...prev, { id: msgId, sender: "You", video: base64, reactions: [], time }]);
     };
     reader.readAsDataURL(file);
   };
@@ -372,6 +985,89 @@ export default function SaathPlay() {
         <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-rose-600 text-white px-5 py-3 rounded-full shadow-lg flex items-center gap-2 animate-bounce">
           <Heart className="w-5 h-5 fill-white" />
           <span className="text-sm font-medium">{nudgeAlert}</span>
+        </div>
+      )}
+
+      {/* Instant Camera Modal with Snapchat-style Filters */}
+      {cameraOpen && (
+        <div className="fixed inset-0 z-50 bg-black/95 flex flex-col items-center justify-center p-4">
+          <div className="w-full max-w-md bg-neutral-900 rounded-2xl overflow-hidden border border-neutral-800">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-800">
+              <span className="text-sm font-semibold flex items-center gap-2">
+                <Camera className="w-4 h-4 text-rose-500" />
+                Live Snap • <span className="text-rose-400">{activeFilter.name}</span>
+              </span>
+              <button onClick={closeInstantCamera} className="p-1.5 rounded-lg bg-neutral-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Live Filtered Camera Preview */}
+            <div className="relative w-full aspect-[3/4] bg-black overflow-hidden">
+              <video
+                ref={cameraVideoRef}
+                autoPlay
+                playsInline
+                muted
+                style={{
+                  filter: activeFilter.css,
+                  transform: facingMode === "user" ? "scaleX(-1)" : "none",
+                }}
+                className="w-full h-full object-cover"
+              />
+
+              {/* Live AR Overlay Preview */}
+              {activeFilter.overlay === "hearts" && (
+                <div className="pointer-events-none absolute inset-0">
+                  <span className="absolute top-5 left-5 text-3xl animate-bounce">💖</span>
+                  <span className="absolute top-7 right-6 text-2xl animate-pulse">✨</span>
+                  <span className="absolute bottom-6 right-6 text-3xl animate-bounce">💕</span>
+                </div>
+              )}
+
+              {activeFilter.overlay === "loveframe" && (
+                <div className="pointer-events-none absolute inset-3 border-4 border-rose-500 rounded-xl flex items-end p-3">
+                  <span className="bg-rose-600/90 text-white text-xs font-bold px-3 py-1 rounded-full">
+                    ❤️ SaathPlay Live
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Horizontal Filter Selector Strip */}
+            <div className="px-3 pt-3 flex items-center gap-2 overflow-x-auto bg-neutral-900">
+              {CAMERA_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setSelectedFilterId(f.id)}
+                  className={`px-3 py-1.5 rounded-full text-xs whitespace-nowrap transition ${
+                    selectedFilterId === f.id
+                      ? "bg-rose-600 text-white font-semibold"
+                      : "bg-neutral-800 text-neutral-300 hover:bg-neutral-700"
+                  }`}
+                >
+                  {f.name}
+                </button>
+              ))}
+            </div>
+
+            <div className="p-4 flex items-center justify-around bg-neutral-900">
+              <button
+                onClick={flipInstantCamera}
+                className="p-3 rounded-full bg-neutral-800 hover:bg-neutral-700"
+                title="Camera Flip"
+              >
+                <SwitchCamera className="w-5 h-5" />
+              </button>
+              <button
+                onClick={captureAndSendSnap}
+                className="px-6 py-3 rounded-full bg-rose-600 hover:bg-rose-500 font-medium text-sm flex items-center gap-2"
+              >
+                <Camera className="w-4 h-4" />
+                Click & Send
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -408,7 +1104,7 @@ export default function SaathPlay() {
           <div className="text-center space-y-2">
             <h2 className="text-2xl font-semibold">Ek Saath Dekho, Kahin Se Bhi</h2>
             <p className="text-sm text-neutral-400">
-              Apna private room banao aur code share karke apne phone ki movies seedha partner ko dikhao.
+              Movies, YouTube, Music, Video Call, Voice Call aur Filter Snaps — sab ek private room mein.
             </p>
           </div>
 
@@ -448,13 +1144,11 @@ export default function SaathPlay() {
         /* Room Screen */
         <main className="max-w-5xl mx-auto p-4 md:p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-4">
-            {/* Room Bar */}
+            {/* Room Bar + Call Controls */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-neutral-400">Room Code:</span>
-                <span className="font-mono font-bold text-rose-400 tracking-wider text-base">
-                  {roomId}
-                </span>
+              <div className="flex items-center gap-2.5">
+                <span className="text-xs text-neutral-400">Room:</span>
+                <span className="font-mono font-bold text-rose-400 tracking-wider text-base">{roomId}</span>
                 <button
                   onClick={copyRoomCode}
                   className="p-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
@@ -462,37 +1156,129 @@ export default function SaathPlay() {
                   {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                 </button>
               </div>
+
+              {/* Voice Call & Video Call Buttons */}
               <div className="flex items-center gap-2">
-                {(isStreamingLocal || receivingLiveVideo) && (
-                  <span className="flex items-center gap-1 text-xs bg-rose-600/20 text-rose-400 px-2.5 py-1 rounded-full">
-                    <Radio className="w-3.5 h-3.5 animate-pulse" />
-                    Live Movie Stream
-                  </span>
+                {callMode === "none" ? (
+                  <>
+                    <button
+                      onClick={() => startCall("audio")}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-medium flex items-center gap-1.5"
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      Voice Call
+                    </button>
+                    <button
+                      onClick={() => startCall("video")}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      Video Call
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      onClick={toggleMic}
+                      className={`p-2 rounded-xl text-xs ${
+                        micMuted ? "bg-amber-600 text-white" : "bg-neutral-800 text-neutral-200"
+                      }`}
+                    >
+                      {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    </button>
+                    {callMode === "video" && (
+                      <button
+                        onClick={toggleCam}
+                        className={`p-2 rounded-xl text-xs ${
+                          camOff ? "bg-amber-600 text-white" : "bg-neutral-800 text-neutral-200"
+                        }`}
+                      >
+                        {camOff ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
+                      </button>
+                    )}
+                    <button
+                      onClick={endCall}
+                      className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-medium flex items-center gap-1"
+                    >
+                      <PhoneOff className="w-3.5 h-3.5" />
+                      End
+                    </button>
+                  </>
                 )}
-                <span className="text-xs text-neutral-400">{partnerStatus}</span>
               </div>
             </div>
 
-            {/* Video Player */}
+            {/* Active Live Voice/Video Call Strip (stays visible while watching movie!) */}
+            {callMode !== "none" && (
+              <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="relative w-24 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
+                    <video
+                      ref={remoteCallVideoRef}
+                      autoPlay
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                    {!partnerInCall && (
+                      <span className="absolute inset-0 flex items-center justify-center text-[10px] text-neutral-400">
+                        Partner...
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative w-20 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
+                    <video
+                      ref={localCallVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute bottom-1 left-1 text-[9px] bg-black/60 px-1 rounded">You</span>
+                  </div>
+                </div>
+                <div className="text-right">
+                  <span className="text-xs text-emerald-400 font-medium flex items-center justify-end gap-1">
+                    <Radio className="w-3.5 h-3.5 animate-pulse" />
+                    {callMode === "video" ? "Live VC Active" : "Voice Call Active"}
+                  </span>
+                  <p className="text-[11px] text-neutral-400 mt-0.5">Movie ke saath baat chalu hai</p>
+                </div>
+              </div>
+            )}
+
+            {/* Main Video / YouTube / Web Player */}
             <div className="bg-black rounded-2xl overflow-hidden border border-neutral-800 shadow-xl">
-              <video
-                ref={videoRef}
-                src={receivingLiveVideo ? undefined : videoUrl}
-                controls
-                playsInline
-                onPlay={() => emitVideoEvent("play")}
-                onPause={() => emitVideoEvent("pause")}
-                onSeeked={() => emitVideoEvent("seek")}
-                className="w-full aspect-video bg-black"
-              />
+              {media.kind === "youtube" ? (
+                <div className="w-full aspect-video bg-black">
+                  <div ref={ytContainerRef} className="w-full h-full" />
+                </div>
+              ) : media.kind === "iframe" ? (
+                <iframe
+                  src={media.src}
+                  allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                  allowFullScreen
+                  className="w-full aspect-video bg-black border-0"
+                />
+              ) : (
+                <video
+                  ref={videoRef}
+                  src={receivingLiveVideo ? undefined : media.src}
+                  controls
+                  playsInline
+                  onPlay={() => emitVideoEvent("play")}
+                  onPause={() => emitVideoEvent("pause")}
+                  onSeeked={() => emitVideoEvent("seek")}
+                  className="w-full aspect-video bg-black"
+                />
+              )}
             </div>
 
-            {/* Controls */}
+            {/* Video Link & Action Controls */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 space-y-3">
               <form onSubmit={handleLoadNewVideo} className="flex gap-2">
                 <input
                   type="text"
-                  placeholder="Direct MP4 Video Link paste karo..."
+                  placeholder="YouTube, Vimeo, Drive, MP4 ya kisi bhi app/site ka video link..."
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
                   className="flex-1 px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-sm focus:outline-none focus:border-rose-500"
@@ -506,49 +1292,100 @@ export default function SaathPlay() {
                 </button>
               </form>
 
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <label className="cursor-pointer px-3.5 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1.5">
                   <Play className="w-3.5 h-3.5 text-rose-400" />
-                  Phone/PC se Video Chuno (Live Dikhao)
+                  Gallery Movie Live Dikhao
                   <input type="file" accept="video/*" onChange={handleLocalVideoFile} className="hidden" />
                 </label>
+
+                <button
+                  onClick={() => setShowMusicBar((p) => !p)}
+                  className="px-3.5 py-2 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/40 text-purple-300 text-xs font-medium flex items-center gap-1.5"
+                >
+                  <Music className="w-3.5 h-3.5" />
+                  Together Music
+                </button>
 
                 {!isSharingScreen ? (
                   <button
                     onClick={startScreenShare}
-                    className="px-3.5 py-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-medium flex items-center gap-2"
+                    className="px-3.5 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-medium flex items-center gap-1.5"
                   >
                     <Monitor className="w-3.5 h-3.5 text-sky-400" />
-                    Screen Share Karo
+                    Screen Share
                   </button>
                 ) : (
                   <button
                     onClick={stopScreenShare}
-                    className="px-3.5 py-2.5 rounded-xl bg-red-600/20 text-red-400 border border-red-600/40 text-xs font-medium flex items-center gap-2"
+                    className="px-3.5 py-2 rounded-xl bg-red-600/20 text-red-400 border border-red-600/40 text-xs font-medium flex items-center gap-1.5"
                   >
                     <PhoneOff className="w-3.5 h-3.5" />
-                    Screen Share Roko
+                    Stop Share
                   </button>
                 )}
               </div>
+
+              {/* Together Music Section */}
+              {showMusicBar && (
+                <div className="pt-3 border-t border-neutral-800 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-purple-300 flex items-center gap-1.5">
+                      <Music className="w-3.5 h-3.5" />
+                      Saath Mein Music Suno (Synced)
+                    </span>
+                    <label className="cursor-pointer text-xs px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300">
+                      Phone se Song Chuno
+                      <input type="file" accept="audio/*" onChange={handleLocalMusicFile} className="hidden" />
+                    </label>
+                  </div>
+                  <form onSubmit={handleLoadMusic} className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="MP3 / Audio link paste karo..."
+                      value={musicInput}
+                      onChange={(e) => setMusicInput(e.target.value)}
+                      className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-xs font-medium"
+                    >
+                      Play
+                    </button>
+                  </form>
+                  {musicUrl && (
+                    <audio
+                      ref={audioRef}
+                      src={musicUrl}
+                      controls
+                      autoPlay
+                      onPlay={() => emitMusicEvent("music-play")}
+                      onPause={() => emitMusicEvent("music-pause")}
+                      onSeeked={() => emitMusicEvent("music-seek")}
+                      className="w-full h-9"
+                    />
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Partner Screen Stream */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
               <p className="text-xs text-neutral-400 mb-2 flex items-center gap-1.5">
                 <Monitor className="w-3.5 h-3.5 text-sky-400" />
-                Partner Live Screen Stream
+                Partner Live Screen Stream ({partnerStatus})
               </p>
               <video
                 ref={remoteScreenRef}
                 autoPlay
                 playsInline
-                className="w-full max-h-60 rounded-xl bg-neutral-950 object-contain"
+                className="w-full max-h-52 rounded-xl bg-neutral-950 object-contain"
               />
             </div>
           </div>
 
-          {/* Right Column */}
+          {/* Right Column: Nudges + Rich Chat */}
           <div className="space-y-4">
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -575,54 +1412,153 @@ export default function SaathPlay() {
                   1 Min Ruko
                 </button>
                 <button
-                  onClick={() => sendNudge("Free ho toh call karo")}
+                  onClick={() => sendNudge("Call par aao na")}
                   className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
                 >
-                  Call Karo
+                  Call Par Aao
                 </button>
               </div>
             </div>
 
-            {/* Chat & Photo Share */}
-            <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 flex flex-col h-[380px]">
-              <h3 className="text-sm font-semibold mb-3">Quick Chat & Photo Share</h3>
+            {/* Chat, Live Filter Snap, Voice Note, Photo, Video & Reactions */}
+            <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 flex flex-col h-[460px]">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-sm font-semibold">Chat, Snaps & Voice Notes</h3>
+                <button
+                  onClick={() => openInstantCamera()}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Filter Snap
+                </button>
+              </div>
 
-              <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              <div className="flex-1 overflow-y-auto space-y-3 pr-1">
                 {messages.length === 0 && (
                   <p className="text-xs text-neutral-500 text-center mt-12">
-                    Yahan message ya turant photo share karo...
+                    Message, voice note, video ya filter snap bhejo...
                   </p>
                 )}
-                {messages.map((m, i) => (
+                {messages.map((m) => (
                   <div
-                    key={i}
-                    className={`p-2.5 rounded-xl max-w-[85%] text-xs ${
-                      m.sender === "You"
-                        ? "ml-auto bg-rose-600 text-white"
-                        : "bg-neutral-800 text-neutral-200"
+                    key={m.id}
+                    className={`flex flex-col max-w-[86%] ${
+                      m.sender === "You" ? "ml-auto items-end" : "items-start"
                     }`}
                   >
-                    {m.image && (
-                      <img src={m.image} alt="Shared" className="rounded-lg mb-1 max-h-40 object-cover" />
+                    <div
+                      className={`p-2.5 rounded-2xl text-xs w-full ${
+                        m.sender === "You"
+                          ? "bg-rose-600 text-white"
+                          : "bg-neutral-800 text-neutral-200"
+                      }`}
+                    >
+                      {m.isSnap && (
+                        <span className="inline-block text-[10px] uppercase tracking-wider bg-black/30 px-2 py-0.5 rounded mb-1">
+                          Snap • {m.filterName || "Live"}
+                        </span>
+                      )}
+                      {m.image && (
+                        <img src={m.image} alt="Shared" className="rounded-lg mb-1 max-h-48 w-full object-cover" />
+                      )}
+                      {m.video && (
+                        <video src={m.video} controls playsInline className="rounded-lg mb-1 max-h-48 w-full" />
+                      )}
+                      {m.audio && (
+                        <audio src={m.audio} controls className="h-8 max-w-[210px] my-1" />
+                      )}
+                      {m.text && <p>{m.text}</p>}
+
+                      <div className="flex items-center justify-between gap-2 mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveReactionMsgId((prev) => (prev === m.id ? null : m.id))
+                          }
+                          className="text-[11px] opacity-80 hover:opacity-100 bg-black/20 px-2 py-0.5 rounded-full"
+                        >
+                          + React
+                        </button>
+                        <span className="text-[10px] opacity-75">{m.time}</span>
+                      </div>
+                    </div>
+
+                    {/* Reaction Picker Popover */}
+                    {activeReactionMsgId === m.id && (
+                      <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-700 px-2.5 py-1.5 rounded-full shadow-lg mt-1 z-10">
+                        {QUICK_REACTIONS.map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            onClick={() => handleReactToMessage(m.id, emoji)}
+                            className="text-base hover:scale-125 transition"
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                      </div>
                     )}
-                    {m.text && <p>{m.text}</p>}
-                    <span className="block text-[10px] opacity-70 mt-1 text-right">{m.time}</span>
+
+                    {/* Applied Reactions Badge */}
+                    {m.reactions && m.reactions.length > 0 && (
+                      <div className="flex items-center gap-1 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded-full -mt-1.5 shadow text-xs">
+                        {m.reactions.map((r, idx) => (
+                          <span key={idx}>{r}</span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
 
-              <form onSubmit={sendChat} className="flex items-center gap-2 pt-3 border-t border-neutral-800 mt-2">
-                <label className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300">
+              {/* Chat Input + Media Buttons */}
+              <form onSubmit={sendChat} className="flex items-center gap-1.5 pt-3 border-t border-neutral-800 mt-2">
+                <button
+                  type="button"
+                  onClick={() => openInstantCamera()}
+                  title="Filter Camera Snap"
+                  className="p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-rose-400"
+                >
+                  <Camera className="w-4 h-4" />
+                </button>
+
+                <label
+                  title="Photo Bhejo"
+                  className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
+                >
                   <ImageIcon className="w-4 h-4" />
                   <input type="file" accept="image/*" onChange={handlePhotoShare} className="hidden" />
                 </label>
+
+                <label
+                  title="Video Bhejo"
+                  className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
+                >
+                  <Film className="w-4 h-4" />
+                  <input type="file" accept="video/*" onChange={handleChatVideoShare} className="hidden" />
+                </label>
+
+                <button
+                  type="button"
+                  onClick={toggleVoiceRecording}
+                  title="Voice Note Record Karo"
+                  className={`p-2 rounded-xl transition ${
+                    isRecordingVoice
+                      ? "bg-red-600 text-white animate-pulse"
+                      : "bg-neutral-800 hover:bg-neutral-700 text-emerald-400"
+                  }`}
+                >
+                  <Mic className="w-4 h-4" />
+                </button>
+
                 <input
                   type="text"
-                  placeholder="Message likho..."
+                  placeholder="Message..."
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
                 />
+
                 <button
                   type="submit"
                   className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white"
