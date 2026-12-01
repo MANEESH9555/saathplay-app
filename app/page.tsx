@@ -25,6 +25,8 @@ import {
   Film,
   X,
   SwitchCamera,
+  Bell,
+  BellRing,
 } from "lucide-react";
 
 const SERVER_URL = "https://saathplay-server.onrender.com";
@@ -37,13 +39,11 @@ type ParsedMedia =
 function parseMediaUrl(raw: string): ParsedMedia {
   const url = raw.trim();
 
-  // YouTube (watch, youtu.be, shorts, live, embed)
   const ytMatch = url.match(
     /(?:youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
   );
   if (ytMatch) return { kind: "youtube", id: ytMatch[1], rawUrl: url };
 
-  // Vimeo
   const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/);
   if (vimeoMatch) {
     return {
@@ -54,7 +54,6 @@ function parseMediaUrl(raw: string): ParsedMedia {
     };
   }
 
-  // Dailymotion
   const dmMatch = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/);
   if (dmMatch) {
     return {
@@ -65,7 +64,6 @@ function parseMediaUrl(raw: string): ParsedMedia {
     };
   }
 
-  // Google Drive video share link
   const driveMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
   if (driveMatch) {
     return {
@@ -76,12 +74,10 @@ function parseMediaUrl(raw: string): ParsedMedia {
     };
   }
 
-  // Direct video files (.mp4, .webm, .ogg, .m3u8, etc.)
   if (/\.(mp4|webm|ogg|mov|m3u8)(\?.*)?$/i.test(url) || url.startsWith("blob:")) {
     return { kind: "video", src: url, rawUrl: url };
   }
 
-  // Any other embeddable web player link
   return { kind: "iframe", src: url, label: "Web Player", rawUrl: url };
 }
 
@@ -117,7 +113,13 @@ export default function SaathPlay() {
   const [inputRoom, setInputRoom] = useState("");
   const [joined, setJoined] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [partnerJoined, setPartnerJoined] = useState(false);
   const [partnerStatus, setPartnerStatus] = useState("Partner ka intezar...");
+
+  // Always-On Couple Channel & Phone Notification State
+  const [coupleCode, setCoupleCode] = useState("");
+  const [notifEnabled, setNotifEnabled] = useState(false);
+  const [quickAlertMsg, setQuickAlertMsg] = useState("Miss You ❤️ SaathPlay par aao!");
 
   const defaultMp4 =
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
@@ -134,6 +136,8 @@ export default function SaathPlay() {
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const isRemoteAction = useRef(false);
   const roomIdRef = useRef("");
+  const coupleCodeRef = useRef("");
+  const partnerJoinedRef = useRef(false);
   const mediaRef = useRef<ParsedMedia>(media);
 
   // WebRTC Refs
@@ -188,20 +192,124 @@ export default function SaathPlay() {
   }, [roomId]);
 
   useEffect(() => {
+    coupleCodeRef.current = coupleCode;
+  }, [coupleCode]);
+
+  useEffect(() => {
+    partnerJoinedRef.current = partnerJoined;
+  }, [partnerJoined]);
+
+  useEffect(() => {
     mediaRef.current = media;
   }, [media]);
+
+  // Register Service Worker & Restore Saved Couple Channel on Startup
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    if ("Notification" in window && Notification.permission === "granted") {
+      setNotifEnabled(true);
+    }
+
+    const savedCouple = localStorage.getItem("saathplay_couple_code") || "SAATH26";
+    setCoupleCode(savedCouple);
+    coupleCodeRef.current = savedCouple;
+
+    // Auto-fill room if opened via notification tap
+    const params = new URLSearchParams(window.location.search);
+    const inviteRoom = params.get("room");
+    if (inviteRoom) {
+      setInputRoom(inviteRoom.toUpperCase());
+    }
+  }, []);
+
+  // Trigger real Android/System Notification on partner's phone
+  const triggerSystemNotification = async (title: string, body: string, targetRoom?: string) => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+
+    const url = targetRoom ? `/?room=${encodeURIComponent(targetRoom)}` : "/";
+
+    try {
+      if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        await reg.showNotification(title, {
+          body,
+          icon: "/icon",
+          badge: "/icon",
+          tag: "saathplay-alert",
+          data: { url },
+        });
+        return;
+      }
+    } catch {
+      // Fallback to standard Notification
+    }
+
+    new Notification(title, { body, icon: "/icon" });
+  };
+
+  const enablePhoneNotifications = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      showToast("Is browser mein notifications supported nahi hain.");
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm === "granted") {
+      setNotifEnabled(true);
+      showToast("Phone Notifications ON ho gayi hain!");
+      triggerSystemNotification(
+        "SaathPlay Connected ❤️",
+        "Ab partner ka koi bhi message ya invite seedha notification mein aayega."
+      );
+    } else {
+      showToast("Phone Settings se SaathPlay ki Notification allow karo.");
+    }
+  };
+
+  const handleSaveCoupleCode = (val: string) => {
+    const clean = val.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    setCoupleCode(clean);
+    coupleCodeRef.current = clean;
+    localStorage.setItem("saathplay_couple_code", clean);
+    if (socket && clean.length >= 3) {
+      socket.emit("join-room", `COUPLE_${clean}`);
+    }
+  };
+
+  // Send Direct Alert / Invite to Partner even when they haven't joined the room yet!
+  const sendOfflinePartnerAlert = (customMsg?: string) => {
+    const msg = (customMsg || quickAlertMsg).trim();
+    if (!msg) return;
+    const channel = `COUPLE_${coupleCodeRef.current || "SAATH26"}`;
+    const activeRoom = roomIdRef.current || inputRoom.trim().toUpperCase() || "";
+
+    socket?.emit("send-nudge", {
+      roomId: channel,
+      message: msg,
+      inviteRoom: activeRoom,
+    });
+    socket?.emit("send-message", {
+      roomId: channel,
+      offlineAlertText: msg,
+      inviteRoom: activeRoom,
+      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    });
+
+    showToast("Partner ke phone par notification bhej diya gaya!");
+  };
 
   // Helper to send command to YouTube embed iframe via postMessage
   const sendYouTubeCommand = (func: string, args: unknown[] = []) => {
     const win = ytIframeRef.current?.contentWindow;
     if (!win) return;
-    win.postMessage(
-      JSON.stringify({ event: "command", func, args }),
-      "*"
-    );
+    win.postMessage(JSON.stringify({ event: "command", func, args }), "*");
   };
 
-  // Listen for YouTube iframe play/pause state updates
   useEffect(() => {
     const onWindowMessage = (event: MessageEvent) => {
       if (typeof event.data !== "string") return;
@@ -218,7 +326,7 @@ export default function SaathPlay() {
           }
         }
       } catch {
-        // ignore non-JSON messages
+        // ignore
       }
     };
     window.addEventListener("message", onWindowMessage);
@@ -230,14 +338,23 @@ export default function SaathPlay() {
     const newSocket = io(SERVER_URL, { transports: ["websocket", "polling"] });
     setSocket(newSocket);
 
-    newSocket.on("connect", () => setConnected(true));
+    newSocket.on("connect", () => {
+      setConnected(true);
+      const savedCouple = localStorage.getItem("saathplay_couple_code") || "SAATH26";
+      newSocket.emit("join-room", `COUPLE_${savedCouple}`);
+      if (roomIdRef.current) {
+        newSocket.emit("join-room", roomIdRef.current);
+      }
+    });
+
     newSocket.on("disconnect", () => setConnected(false));
 
     newSocket.on("user-joined", () => {
+      setPartnerJoined(true);
+      partnerJoinedRef.current = true;
       setPartnerStatus("Partner jud gaya hai!");
       showToast("Tumhara partner room mein aa gaya!");
 
-      // Auto-sync current video/YouTube link to newly joined partner!
       const currentMedia = mediaRef.current;
       if (currentMedia.rawUrl && !currentMedia.rawUrl.startsWith("blob:")) {
         newSocket.emit("video-action", {
@@ -255,6 +372,7 @@ export default function SaathPlay() {
 
       if (localVideoStreamRef.current) {
         startLiveVideoBroadcast(newSocket, roomIdRef.current, localVideoStreamRef.current);
+        showToast("Ab tumhara video partner ke screen par live dikh raha hai!");
       }
     });
 
@@ -391,15 +509,24 @@ export default function SaathPlay() {
       }
     );
 
-    // Silent Nudge
-    newSocket.on("receive-nudge", (data: { message: string }) => {
+    // Silent Nudge + System Phone Notification (works even outside the room!)
+    newSocket.on("receive-nudge", (data: { message: string; inviteRoom?: string }) => {
       if (typeof navigator !== "undefined" && navigator.vibrate) {
-        navigator.vibrate([200, 100, 200]);
+        navigator.vibrate([250, 100, 250, 100, 300]);
       }
-      showToast(data.message || "Partner ne tumhe yaad kiya!");
+      const alertText = data.message || "Partner ne tumhe yaad kiya! ❤️";
+      showToast(alertText);
+      triggerSystemNotification(
+        "SaathPlay ❤️ Partner Alert",
+        data.inviteRoom ? `${alertText} (Room: ${data.inviteRoom})` : alertText,
+        data.inviteRoom
+      );
+      if (data.inviteRoom && !roomIdRef.current) {
+        setInputRoom(data.inviteRoom);
+      }
     });
 
-    // Chat, Media Sync Backup, Snaps, Voice Notes & Reactions
+    // Chat, Media Sync Backup, Offline Alert, Snaps, Voice Notes & Reactions
     newSocket.on(
       "receive-message",
       (
@@ -407,9 +534,17 @@ export default function SaathPlay() {
           reactionTargetId?: string;
           emoji?: string;
           syncMediaUrl?: string;
+          offlineAlertText?: string;
+          inviteRoom?: string;
         }
       ) => {
-        // Backup media URL sync (guarantees YouTube/links always appear on partner's screen)
+        if (data.offlineAlertText) {
+          if (data.inviteRoom && !roomIdRef.current) {
+            setInputRoom(data.inviteRoom);
+          }
+          return;
+        }
+
         if (data.syncMediaUrl) {
           if (mediaRef.current.rawUrl !== data.syncMediaUrl) {
             setReceivingLiveVideo(false);
@@ -438,6 +573,17 @@ export default function SaathPlay() {
 
         const msgId = data.id || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         setMessages((prev) => [...prev, { ...data, id: msgId, sender: "Partner", reactions: [] }]);
+
+        const notifBody = data.isSnap
+          ? "Live filter snap bheja hai 📸"
+          : data.audio
+          ? "Voice note bheja hai 🎤"
+          : data.image
+          ? "Photo bheji hai 🖼️"
+          : data.text || "Naya message aaya hai ❤️";
+
+        triggerSystemNotification("SaathPlay • Partner", notifBody, roomIdRef.current);
+
         if (data.isSnap) showToast("Partner ne live filter snap bheja!");
         else if (data.audio) showToast("Partner ne voice note bheja!");
       }
@@ -464,6 +610,8 @@ export default function SaathPlay() {
 
     pc.ontrack = (event) => {
       if (channel === "video") {
+        setPartnerJoined(true);
+        partnerJoinedRef.current = true;
         setMedia({ kind: "video", src: "", rawUrl: "" });
         setReceivingLiveVideo(true);
         if (videoRef.current) {
@@ -569,6 +717,8 @@ export default function SaathPlay() {
     setRoomId(code);
     roomIdRef.current = code;
     setInputRoom(code);
+    setPartnerJoined(false);
+    partnerJoinedRef.current = false;
     socket?.emit("join-room", code);
     setJoined(true);
   };
@@ -578,6 +728,8 @@ export default function SaathPlay() {
     if (!code) return;
     setRoomId(code);
     roomIdRef.current = code;
+    setPartnerJoined(true);
+    partnerJoinedRef.current = true;
     socket?.emit("join-room", code);
     setJoined(true);
     setPartnerStatus("Room se jud gaye!");
@@ -614,6 +766,7 @@ export default function SaathPlay() {
     setUrlInput("");
   };
 
+  // Local Movie File -> Stream only when partner is present, otherwise queue for join!
   const handleLocalVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !socket) return;
@@ -642,11 +795,16 @@ export default function SaathPlay() {
             localVideoStreamRef.current = stream;
             setIsStreamingLocal(true);
             await vidEl.play().catch(() => {});
-            await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
-            showToast("Video seedha partner ke screen par live stream ho raha hai!");
+
+            if (partnerJoinedRef.current) {
+              await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
+              showToast("Video seedha partner ke screen par live stream ho raha hai!");
+            } else {
+              showToast("Video ready! Partner abhi room mein nahi hai — join hote hi live dikhega.");
+            }
           }
         } catch {
-          showToast("Live stream shuru karne ke liye video Play dabao.");
+          showToast("Video Play dabao.");
         }
       };
     }, 50);
@@ -860,9 +1018,14 @@ export default function SaathPlay() {
     setActiveReactionMsgId(null);
   };
 
+  // Send Nudge to BOTH current room AND partner's always-on Couple Channel
   const sendNudge = (msg: string) => {
-    socket?.emit("send-nudge", { roomId, message: msg });
-    showToast("Nudge bhej diya gaya!");
+    if (roomId) {
+      socket?.emit("send-nudge", { roomId, message: msg, inviteRoom: roomId });
+    }
+    const channel = `COUPLE_${coupleCodeRef.current || "SAATH26"}`;
+    socket?.emit("send-nudge", { roomId: channel, message: msg, inviteRoom: roomId });
+    showToast("Partner ke phone par notification bhej diya!");
   };
 
   const sendChat = (e: React.FormEvent) => {
@@ -1008,24 +1171,38 @@ export default function SaathPlay() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-full bg-neutral-800">
-          {connected ? (
-            <>
-              <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="text-emerald-400">Server Live</span>
-            </>
-          ) : (
-            <>
-              <WifiOff className="w-3.5 h-3.5 text-amber-400" />
-              <span className="text-amber-400">Connecting...</span>
-            </>
-          )}
+        <div className="flex items-center gap-2">
+          <button
+            onClick={enablePhoneNotifications}
+            className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full transition ${
+              notifEnabled
+                ? "bg-emerald-600/20 text-emerald-300 border border-emerald-500/30"
+                : "bg-rose-600/20 text-rose-300 border border-rose-500/40 animate-pulse"
+            }`}
+          >
+            {notifEnabled ? <BellRing className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
+            <span>{notifEnabled ? "Alerts ON" : "Enable Alerts"}</span>
+          </button>
+
+          <div className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full bg-neutral-800">
+            {connected ? (
+              <>
+                <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="text-emerald-400">Live</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                <span className="text-amber-400">...</span>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
       {/* Lobby */}
       {!joined ? (
-        <main className="max-w-md mx-auto px-5 py-16 space-y-8">
+        <main className="max-w-md mx-auto px-5 py-10 space-y-6">
           <div className="text-center space-y-2">
             <h2 className="text-2xl font-semibold">Ek Saath Dekho, Kahin Se Bhi</h2>
             <p className="text-sm text-neutral-400">
@@ -1033,6 +1210,7 @@ export default function SaathPlay() {
             </p>
           </div>
 
+          {/* Room Create / Join Box */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 space-y-5">
             <button
               onClick={createRoom}
@@ -1061,6 +1239,59 @@ export default function SaathPlay() {
                 className="w-full py-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 font-medium transition"
               >
                 Room Join Karo
+              </button>
+            </div>
+          </div>
+
+          {/* Always-On Partner Alert / Message Box (Works even when partner hasn't joined a room!) */}
+          <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
+                <BellRing className="w-4 h-4 text-rose-500" />
+                Partner ko Direct Notification Bhejo
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-neutral-400">Couple ID:</span>
+                <input
+                  type="text"
+                  value={coupleCode}
+                  onChange={(e) => handleSaveCoupleCode(e.target.value)}
+                  className="w-20 px-2 py-0.5 rounded bg-neutral-950 border border-neutral-700 text-xs font-mono text-center text-rose-400 uppercase"
+                />
+              </div>
+            </div>
+            <p className="text-xs text-neutral-400">
+              Partner room mein na bhi ho tab bhi uske phone par turant notification aur vibration jayegi:
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {["Miss You ❤️", "SaathPlay par aao!", "Movie dekhein? 🎬", "Free ho toh call karo 📞"].map(
+                (preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => sendOfflinePartnerAlert(preset)}
+                    className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-rose-600/30 text-xs transition"
+                  >
+                    {preset}
+                  </button>
+                )
+              )}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                placeholder="Apna message likho..."
+                value={quickAlertMsg}
+                onChange={(e) => setQuickAlertMsg(e.target.value)}
+                className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+              />
+              <button
+                type="button"
+                onClick={() => sendOfflinePartnerAlert()}
+                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium flex items-center gap-1"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Notify
               </button>
             </div>
           </div>
@@ -1303,7 +1534,7 @@ export default function SaathPlay() {
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
               <p className="text-xs text-neutral-400 mb-2 flex items-center gap-1.5">
                 <Monitor className="w-3.5 h-3.5 text-sky-400" />
-                Partner Live Screen Stream ({partnerStatus})
+                Partner Status: {partnerStatus}
               </p>
               <video
                 ref={remoteScreenRef}
@@ -1319,20 +1550,23 @@ export default function SaathPlay() {
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-semibold flex items-center gap-2">
                 <Heart className="w-4 h-4 text-rose-500 fill-rose-500" />
-                Silent Nudges (Vibrate Alert)
+                Partner Phone Notification Alerts
               </h3>
+              <p className="text-[11px] text-neutral-400">
+                Partner room mein na bhi ho tab bhi uske phone par alert jayega:
+              </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
-                  onClick={() => sendNudge("Miss you!")}
+                  onClick={() => sendNudge("Miss you! ❤️")}
                   className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
                 >
-                  Miss You
+                  Miss You ❤️
                 </button>
                 <button
-                  onClick={() => sendNudge("Video start karein?")}
+                  onClick={() => sendNudge("SaathPlay par aao, video dekhein!")}
                   className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
                 >
-                  Start Karein?
+                  Room Mein Aao
                 </button>
                 <button
                   onClick={() => sendNudge("Ek minute ruko!")}
@@ -1341,7 +1575,7 @@ export default function SaathPlay() {
                   1 Min Ruko
                 </button>
                 <button
-                  onClick={() => sendNudge("Call par aao na")}
+                  onClick={() => sendNudge("Free ho toh call par aao 📞")}
                   className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
                 >
                   Call Par Aao
