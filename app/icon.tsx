@@ -18,7 +18,6 @@ export default function Icon() {
           alignItems: "center",
           justifyContent: "center",
           background: "linear-gradient(135deg, #042f2e 0%, #0f172a 55%, #1e293b 100%)",
-          borderRadius: "115px",
         }}
       >
         <svg width="460" height="330" viewBox="0 0 512 330">
