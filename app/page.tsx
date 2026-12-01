@@ -166,6 +166,8 @@ export default function SaathPlay() {
   const ytHostRef = useRef<HTMLDivElement | null>(null);
   const isRemoteAction = useRef(false);
   const roomIdRef = useRef("");
+  const joinedRef = useRef(false);
+  const roomJoinedAtRef = useRef<number>(0);
   const coupleCodeRef = useRef("");
   const partnerJoinedRef = useRef(false);
   const mediaRef = useRef<ParsedMedia>(media);
@@ -224,6 +226,10 @@ export default function SaathPlay() {
   }, [roomId]);
 
   useEffect(() => {
+    joinedRef.current = joined;
+  }, [joined]);
+
+  useEffect(() => {
     coupleCodeRef.current = coupleCode;
   }, [coupleCode]);
 
@@ -235,6 +241,28 @@ export default function SaathPlay() {
     mediaRef.current = media;
   }, [media]);
 
+  // Cleanly stop any outgoing/incoming WebRTC local movie stream when switching media sources
+  const resetMovieWebRTC = () => {
+    localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localVideoStreamRef.current = null;
+    videoPeerRef.current?.close();
+    videoPeerRef.current = null;
+    setIsStreamingLocal(false);
+    setReceivingLiveVideo(false);
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  // Mark partner as present whenever any partner signal arrives
+  const markPartnerPresent = () => {
+    if (!partnerJoinedRef.current) {
+      setPartnerJoined(true);
+      partnerJoinedRef.current = true;
+      setPartnerStatus("Partner jud gaya hai!");
+    }
+  };
+
   // Load Official YouTube IFrame API
   useEffect(() => {
     if (typeof window !== "undefined" && !window.YT) {
@@ -244,7 +272,7 @@ export default function SaathPlay() {
     }
   }, []);
 
-  // Two-Way YouTube Player Setup (Play, Pause & Seek synced both ways!)
+  // Two-Way YouTube Player Setup
   useEffect(() => {
     if (media.kind !== "youtube") {
       if (ytPlayerRef.current) {
@@ -286,14 +314,12 @@ export default function SaathPlay() {
             lastYtTimeRef.current = currentTime;
 
             if (event.data === 1) {
-              // PLAYING -> Sync to partner
               socket.emit("video-action", {
                 roomId: roomIdRef.current,
                 type: "play",
                 currentTime,
               });
             } else if (event.data === 2) {
-              // PAUSED -> Sync pause to partner
               socket.emit("video-action", {
                 roomId: roomIdRef.current,
                 type: "pause",
@@ -316,7 +342,7 @@ export default function SaathPlay() {
     };
   }, [media, socket]);
 
-  // Detect YouTube manual timeline seek & sync to partner
+  // Detect YouTube manual seek
   useEffect(() => {
     if (media.kind !== "youtube" || !socket) return;
     const interval = setInterval(() => {
@@ -431,7 +457,6 @@ export default function SaathPlay() {
     showToast("Partner ke phone par notification bhej diya gaya!");
   };
 
-  // Clear Partner Screen cleanly when partner stops sharing
   const clearRemoteScreenView = () => {
     if (remoteScreenRef.current) {
       const oldStream = remoteScreenRef.current.srcObject as MediaStream | null;
@@ -453,17 +478,20 @@ export default function SaathPlay() {
       setConnected(true);
       const savedCouple = localStorage.getItem("saathplay_couple_code") || "SAATH26";
       newSocket.emit("join-room", `COUPLE_${savedCouple}`);
-      if (roomIdRef.current) {
+      if (roomIdRef.current && joinedRef.current) {
+        roomJoinedAtRef.current = Date.now();
         newSocket.emit("join-room", roomIdRef.current);
       }
     });
 
     newSocket.on("disconnect", () => setConnected(false));
 
-    newSocket.on("user-joined", () => {
-      setPartnerJoined(true);
-      partnerJoinedRef.current = true;
-      setPartnerStatus("Partner jud gaya hai!");
+    newSocket.on("user-joined", (joinedSocketId?: string) => {
+      if (!joinedRef.current || !roomIdRef.current) return;
+      if (joinedSocketId && joinedSocketId === newSocket.id) return;
+      if (Date.now() - roomJoinedAtRef.current < 1200) return;
+
+      markPartnerPresent();
       showToast("Tumhara partner room mein aa gaya!");
 
       const currentMedia = mediaRef.current;
@@ -487,16 +515,17 @@ export default function SaathPlay() {
       }
     });
 
-    // Two-Way Video (YouTube + MP4 + Gallery Live Stream) & Music Sync Handler
+    // Two-Way Video & Music Sync Handler
     newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
-      // Handle Screen Share Stop Signal
+      if (!joinedRef.current) return;
+      markPartnerPresent();
+
       if (data.type === "screen-stopped") {
         clearRemoteScreenView();
         showToast("Partner ne screen share band kar diya.");
         return;
       }
 
-      // Handle Music Sync Events
       if (data.type.startsWith("music-")) {
         const audio = audioRef.current;
         isRemoteMusicAction.current = true;
@@ -521,13 +550,11 @@ export default function SaathPlay() {
         return;
       }
 
-      // Handle Video Sync Events (YouTube + MP4 + Gallery Live Stream)
       isRemoteAction.current = true;
 
       if (data.type === "change-video" && data.url) {
-        setReceivingLiveVideo(false);
-        setIsStreamingLocal(false);
-        if (videoRef.current) videoRef.current.srcObject = null;
+        // Partner switched to a new link (YouTube / MP4 / Web) -> Cleanly close any previous gallery stream!
+        resetMovieWebRTC();
         const parsed = parseMediaUrl(data.url);
         setMedia(parsed);
         showToast("Partner ne naya video lagaya hai!");
@@ -577,8 +604,18 @@ export default function SaathPlay() {
     newSocket.on(
       "webrtc-offer",
       async (payload: { offer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
+        if (!joinedRef.current) return;
+        markPartnerPresent();
+
         const offer = "offer" in payload ? payload.offer : payload;
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
+
+        // If partner starts streaming their gallery movie, stop any outgoing local broadcast on our side
+        if (channel === "video") {
+          localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
+          localVideoStreamRef.current = null;
+          setIsStreamingLocal(false);
+        }
 
         const pc = setupPeer(newSocket, roomIdRef.current, channel);
 
@@ -684,11 +721,12 @@ export default function SaathPlay() {
           return;
         }
 
+        if (!joinedRef.current) return;
+        markPartnerPresent();
+
         if (data.syncMediaUrl) {
           if (mediaRef.current.rawUrl !== data.syncMediaUrl) {
-            setReceivingLiveVideo(false);
-            setIsStreamingLocal(false);
-            if (videoRef.current) videoRef.current.srcObject = null;
+            resetMovieWebRTC();
             setMedia(parseMediaUrl(data.syncMediaUrl));
             showToast("Partner ne naya video lagaya hai!");
           }
@@ -760,15 +798,16 @@ export default function SaathPlay() {
 
     pc.ontrack = (event) => {
       if (channel === "video") {
-        setPartnerJoined(true);
-        partnerJoinedRef.current = true;
+        markPartnerPresent();
+        // Switch player view from YouTube/iframe to video stream cleanly!
         setMedia({ kind: "video", src: "", rawUrl: "" });
+        setIsStreamingLocal(false);
         setReceivingLiveVideo(true);
         if (videoRef.current) {
           videoRef.current.srcObject = event.streams[0];
           videoRef.current.play().catch(() => {});
         }
-        showToast("Partner apna video live dikha raha hai!");
+        showToast("Partner apna gallery video live dikha raha hai!");
       } else if (channel === "call") {
         setPartnerInCall(true);
         if (remoteCallVideoRef.current) {
@@ -876,8 +915,11 @@ export default function SaathPlay() {
     setInputRoom(code);
     setPartnerJoined(false);
     partnerJoinedRef.current = false;
-    socket?.emit("join-room", code);
+    setPartnerStatus("Partner ka intezar...");
+    roomJoinedAtRef.current = Date.now();
+    joinedRef.current = true;
     setJoined(true);
+    socket?.emit("join-room", code);
   };
 
   const joinRoom = () => {
@@ -887,8 +929,10 @@ export default function SaathPlay() {
     roomIdRef.current = code;
     setPartnerJoined(true);
     partnerJoinedRef.current = true;
-    socket?.emit("join-room", code);
+    roomJoinedAtRef.current = Date.now();
+    joinedRef.current = true;
     setJoined(true);
+    socket?.emit("join-room", code);
     setPartnerStatus("Room se jud gaye!");
   };
 
@@ -898,22 +942,19 @@ export default function SaathPlay() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Emit Play, Pause & Seek for BOTH MP4 URLs AND Gallery Live Videos!
   const emitVideoEvent = (type: string, extraUrl?: string) => {
     if (isRemoteAction.current || !socket || !roomId) return;
     const currentTime = videoRef.current?.currentTime || 0;
     socket.emit("video-action", { roomId, type, currentTime, url: extraUrl });
   };
 
+  // Switch to YouTube / MP4 / Web link cleanly from any previous mode
   const handleLoadNewVideo = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanUrl = urlInput.trim();
     if (!cleanUrl) return;
 
-    setIsStreamingLocal(false);
-    setReceivingLiveVideo(false);
-    if (videoRef.current) videoRef.current.srcObject = null;
-
+    resetMovieWebRTC();
     const parsed = parseMediaUrl(cleanUrl);
     setMedia(parsed);
 
@@ -924,48 +965,55 @@ export default function SaathPlay() {
     setUrlInput("");
   };
 
-  // Local Movie File -> Stream only when partner is present, otherwise queue for join!
+  // Switch from YouTube / Link to Local Gallery Movie smoothly & broadcast immediately!
   const handleLocalVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !socket) return;
 
-    setReceivingLiveVideo(false);
+    // Reset input value so selecting even the same file again triggers onChange
+    e.target.value = "";
+
+    resetMovieWebRTC();
     const localBlob = URL.createObjectURL(file);
     setMedia({ kind: "video", src: localBlob, rawUrl: localBlob });
 
-    setTimeout(() => {
-      if (!videoRef.current) return;
-      videoRef.current.srcObject = null;
+    const vidEl = videoRef.current as (HTMLVideoElement & {
+      captureStream?: () => MediaStream;
+      mozCaptureStream?: () => MediaStream;
+    }) | null;
 
-      videoRef.current.onloadeddata = async () => {
-        try {
-          const vidEl = videoRef.current as HTMLVideoElement & {
-            captureStream?: () => MediaStream;
-            mozCaptureStream?: () => MediaStream;
-          };
-          const stream = vidEl.captureStream
-            ? vidEl.captureStream()
-            : vidEl.mozCaptureStream
-            ? vidEl.mozCaptureStream()
-            : null;
+    if (!vidEl) return;
 
-          if (stream) {
-            localVideoStreamRef.current = stream;
-            setIsStreamingLocal(true);
-            await vidEl.play().catch(() => {});
+    vidEl.srcObject = null;
+    vidEl.src = localBlob;
 
+    vidEl.onloadeddata = async () => {
+      try {
+        await vidEl.play().catch(() => {});
+        const stream = vidEl.captureStream
+          ? vidEl.captureStream()
+          : vidEl.mozCaptureStream
+          ? vidEl.mozCaptureStream()
+          : null;
+
+        if (stream) {
+          localVideoStreamRef.current = stream;
+          setIsStreamingLocal(true);
+
+          // Always broadcast to room if roomId exists so partner receives it immediately!
+          if (roomIdRef.current) {
+            await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
             if (partnerJoinedRef.current) {
-              await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
-              showToast("Video seedha partner ke screen par live stream ho raha hai!");
+              showToast("Gallery video seedha partner ke screen par live chal raha hai!");
             } else {
               showToast("Video ready! Partner abhi room mein nahi hai — join hote hi live dikhega.");
             }
           }
-        } catch {
-          showToast("Video Play dabao.");
         }
-      };
-    }, 50);
+      } catch {
+        showToast("Video Play dabao.");
+      }
+    };
   };
 
   const handleLoadMusic = (e: React.FormEvent) => {
@@ -995,7 +1043,6 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime });
   };
 
-  // Screen Share Start & Clean Stop
   const startScreenShare = async () => {
     try {
       if (!socket) return;
@@ -1028,7 +1075,6 @@ export default function SaathPlay() {
     screenPeerRef.current = null;
     setIsSharingScreen(false);
 
-    // Immediately notify partner to clear & hide shared screen!
     if (socket && roomIdRef.current) {
       socket.emit("video-action", {
         roomId: roomIdRef.current,
@@ -1580,14 +1626,16 @@ export default function SaathPlay() {
               </div>
             )}
 
-            {/* Main Video / YouTube / Web Player */}
+            {/* Main Video / YouTube / Web Player (Video element always stays mounted for instant YouTube <-> Gallery switch!) */}
             <div className="bg-black rounded-2xl overflow-hidden border border-neutral-800 shadow-xl">
-              {media.kind === "youtube" ? (
+              {media.kind === "youtube" && (
                 <div
                   ref={ytHostRef}
                   className="w-full aspect-video bg-black [&>iframe]:w-full [&>iframe]:h-full [&>iframe]:border-0"
                 />
-              ) : media.kind === "iframe" ? (
+              )}
+
+              {media.kind === "iframe" && (
                 <iframe
                   key={media.src}
                   src={media.src}
@@ -1595,18 +1643,18 @@ export default function SaathPlay() {
                   allowFullScreen
                   className="w-full aspect-video bg-black border-0"
                 />
-              ) : (
-                <video
-                  ref={videoRef}
-                  src={receivingLiveVideo ? undefined : media.src}
-                  controls
-                  playsInline
-                  onPlay={() => emitVideoEvent("play")}
-                  onPause={() => emitVideoEvent("pause")}
-                  onSeeked={() => emitVideoEvent("seek")}
-                  className="w-full aspect-video bg-black"
-                />
               )}
+
+              <video
+                ref={videoRef}
+                src={receivingLiveVideo || media.kind !== "video" ? undefined : media.src}
+                controls
+                playsInline
+                onPlay={() => emitVideoEvent("play")}
+                onPause={() => emitVideoEvent("pause")}
+                onSeeked={() => emitVideoEvent("seek")}
+                className={`w-full aspect-video bg-black ${media.kind === "video" ? "block" : "hidden"}`}
+              />
             </div>
 
             {/* Video Link & Action Controls */}
@@ -1705,7 +1753,7 @@ export default function SaathPlay() {
               )}
             </div>
 
-            {/* Partner Screen Stream (Only visible while partner is actively sharing!) */}
+            {/* Partner Screen Stream */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
               <div className="flex items-center justify-between mb-2">
                 <p className="text-xs text-neutral-400 flex items-center gap-1.5">
