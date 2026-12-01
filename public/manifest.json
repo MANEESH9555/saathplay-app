@@ -1,0 +1,23 @@
+{
+  "name": "SaathPlay - Private Watch & Connect",
+  "short_name": "SaathPlay",
+  "description": "Ek saath movies dekho, screen share karo aur connected raho.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#042f2e",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
