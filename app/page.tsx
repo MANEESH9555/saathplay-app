@@ -173,13 +173,16 @@ export default function SaathPlay() {
   const mediaRef = useRef<ParsedMedia>(media);
   const lastYtTimeRef = useRef<number>(0);
 
-  // WebRTC Refs
+  // WebRTC Refs (Local Movie + Screen Share)
   const videoPeerRef = useRef<RTCPeerConnection | null>(null);
   const localVideoStreamRef = useRef<MediaStream | null>(null);
 
   const [isSharingScreen, setIsSharingScreen] = useState(false);
   const [partnerScreenActive, setPartnerScreenActive] = useState(false);
+  const [screenNotice, setScreenNotice] = useState("Partner abhi screen share nahi kar raha hai");
   const remoteScreenRef = useRef<HTMLVideoElement | null>(null);
+  const remoteScreenStreamRef = useRef<MediaStream | null>(null);
+  const localScreenPreviewRef = useRef<HTMLVideoElement | null>(null);
   const screenPeerRef = useRef<RTCPeerConnection | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
 
@@ -240,6 +243,22 @@ export default function SaathPlay() {
   useEffect(() => {
     mediaRef.current = media;
   }, [media]);
+
+  // Attach incoming partner screen stream as soon as the <video> mounts
+  useEffect(() => {
+    if (partnerScreenActive && remoteScreenRef.current && remoteScreenStreamRef.current) {
+      remoteScreenRef.current.srcObject = remoteScreenStreamRef.current;
+      remoteScreenRef.current.play().catch(() => {});
+    }
+  }, [partnerScreenActive]);
+
+  // Attach own screen stream preview as soon as <video> mounts
+  useEffect(() => {
+    if (isSharingScreen && localScreenPreviewRef.current && localScreenStreamRef.current) {
+      localScreenPreviewRef.current.srcObject = localScreenStreamRef.current;
+      localScreenPreviewRef.current.play().catch(() => {});
+    }
+  }, [isSharingScreen]);
 
   // Cleanly stop any outgoing/incoming WebRTC local movie stream when switching media sources
   const resetMovieWebRTC = () => {
@@ -457,16 +476,25 @@ export default function SaathPlay() {
     showToast("Partner ke phone par notification bhej diya gaya!");
   };
 
-  const clearRemoteScreenView = () => {
+  // Clear Partner Screen cleanly & notify user when partner cuts screen share
+  const clearRemoteScreenView = (notifyCut = false) => {
+    if (remoteScreenStreamRef.current) {
+      remoteScreenStreamRef.current.getTracks().forEach((t) => t.stop());
+      remoteScreenStreamRef.current = null;
+    }
     if (remoteScreenRef.current) {
-      const oldStream = remoteScreenRef.current.srcObject as MediaStream | null;
-      oldStream?.getTracks().forEach((t) => t.stop());
       remoteScreenRef.current.srcObject = null;
-      remoteScreenRef.current.load();
     }
     screenPeerRef.current?.close();
     screenPeerRef.current = null;
-    setPartnerScreenActive(false);
+
+    setPartnerScreenActive((wasActive) => {
+      if (wasActive && notifyCut) {
+        setScreenNotice("Partner ne screen share cut kar diya hai.");
+        showToast("Partner ne screen share cut kar diya!");
+      }
+      return false;
+    });
   };
 
   // Socket Connection & Handlers
@@ -513,6 +541,10 @@ export default function SaathPlay() {
         startLiveVideoBroadcast(newSocket, roomIdRef.current, localVideoStreamRef.current);
         showToast("Ab tumhara video partner ke screen par live dikh raha hai!");
       }
+
+      if (localScreenStreamRef.current) {
+        startScreenBroadcast(newSocket, roomIdRef.current, localScreenStreamRef.current);
+      }
     });
 
     // Two-Way Video & Music Sync Handler
@@ -521,8 +553,7 @@ export default function SaathPlay() {
       markPartnerPresent();
 
       if (data.type === "screen-stopped") {
-        clearRemoteScreenView();
-        showToast("Partner ne screen share band kar diya.");
+        clearRemoteScreenView(true);
         return;
       }
 
@@ -553,7 +584,6 @@ export default function SaathPlay() {
       isRemoteAction.current = true;
 
       if (data.type === "change-video" && data.url) {
-        // Partner switched to a new link (YouTube / MP4 / Web) -> Cleanly close any previous gallery stream!
         resetMovieWebRTC();
         const parsed = parseMediaUrl(data.url);
         setMedia(parsed);
@@ -610,7 +640,6 @@ export default function SaathPlay() {
         const offer = "offer" in payload ? payload.offer : payload;
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
 
-        // If partner starts streaming their gallery movie, stop any outgoing local broadcast on our side
         if (channel === "video") {
           localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
           localVideoStreamRef.current = null;
@@ -710,7 +739,7 @@ export default function SaathPlay() {
         }
       ) => {
         if (data.screenStopped) {
-          clearRemoteScreenView();
+          clearRemoteScreenView(true);
           return;
         }
 
@@ -792,14 +821,13 @@ export default function SaathPlay() {
           pc.connectionState === "failed" ||
           pc.connectionState === "closed")
       ) {
-        clearRemoteScreenView();
+        clearRemoteScreenView(true);
       }
     };
 
     pc.ontrack = (event) => {
       if (channel === "video") {
         markPartnerPresent();
-        // Switch player view from YouTube/iframe to video stream cleanly!
         setMedia({ kind: "video", src: "", rawUrl: "" });
         setIsStreamingLocal(false);
         setReceivingLiveVideo(true);
@@ -816,14 +844,15 @@ export default function SaathPlay() {
         }
         showToast("Partner call par jud gaya hai!");
       } else {
-        setPartnerScreenActive(true);
         const incomingStream = event.streams[0];
+        remoteScreenStreamRef.current = incomingStream;
+        setPartnerScreenActive(true);
         if (remoteScreenRef.current) {
           remoteScreenRef.current.srcObject = incomingStream;
           remoteScreenRef.current.play().catch(() => {});
         }
         incomingStream.getTracks().forEach((track) => {
-          track.onended = () => clearRemoteScreenView();
+          track.onended = () => clearRemoteScreenView(true);
         });
         showToast("Partner ne apni screen share ki hai!");
       }
@@ -849,6 +878,14 @@ export default function SaathPlay() {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     sock.emit("webrtc-offer", { roomId: activeRoom, offer, channel: "video" });
+  };
+
+  const startScreenBroadcast = async (sock: Socket, activeRoom: string, stream: MediaStream) => {
+    const pc = setupPeer(sock, activeRoom, "screen");
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sock.emit("webrtc-offer", { roomId: activeRoom, offer, channel: "screen" });
   };
 
   const startCall = async (mode: "audio" | "video") => {
@@ -948,7 +985,6 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime, url: extraUrl });
   };
 
-  // Switch to YouTube / MP4 / Web link cleanly from any previous mode
   const handleLoadNewVideo = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanUrl = urlInput.trim();
@@ -965,12 +1001,10 @@ export default function SaathPlay() {
     setUrlInput("");
   };
 
-  // Switch from YouTube / Link to Local Gallery Movie smoothly & broadcast immediately!
   const handleLocalVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !socket) return;
 
-    // Reset input value so selecting even the same file again triggers onChange
     e.target.value = "";
 
     resetMovieWebRTC();
@@ -1000,7 +1034,6 @@ export default function SaathPlay() {
           localVideoStreamRef.current = stream;
           setIsStreamingLocal(true);
 
-          // Always broadcast to room if roomId exists so partner receives it immediately!
           if (roomIdRef.current) {
             await startLiveVideoBroadcast(socket, roomIdRef.current, stream);
             if (partnerJoinedRef.current) {
@@ -1043,6 +1076,7 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime });
   };
 
+  // Start Screen Share (Visible immediately to partner + shows your live preview)
   const startScreenShare = async () => {
     try {
       if (!socket) return;
@@ -1050,12 +1084,8 @@ export default function SaathPlay() {
       localScreenStreamRef.current = stream;
       setIsSharingScreen(true);
 
-      const pc = setupPeer(socket, roomIdRef.current, "screen");
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit("webrtc-offer", { roomId: roomIdRef.current, offer, channel: "screen" });
+      await startScreenBroadcast(socket, roomIdRef.current, stream);
+      showToast("Tumhari screen ab partner ko live dikh rahi hai!");
 
       stream.getTracks().forEach((track) => {
         track.onended = () => stopScreenShare();
@@ -1065,15 +1095,20 @@ export default function SaathPlay() {
     }
   };
 
+  // Cut Screen Share & immediately tell partner's screen to hide it
   const stopScreenShare = () => {
     localScreenStreamRef.current?.getTracks().forEach((t) => {
       t.onended = null;
       t.stop();
     });
     localScreenStreamRef.current = null;
+    if (localScreenPreviewRef.current) {
+      localScreenPreviewRef.current.srcObject = null;
+    }
     screenPeerRef.current?.close();
     screenPeerRef.current = null;
     setIsSharingScreen(false);
+    setScreenNotice("Tumne screen share cut kar diya hai.");
 
     if (socket && roomIdRef.current) {
       socket.emit("video-action", {
@@ -1087,7 +1122,7 @@ export default function SaathPlay() {
         time: "",
       });
     }
-    showToast("Screen share band kar diya gaya.");
+    showToast("Screen share cut kar diya gaya.");
   };
 
   const openInstantCamera = async (mode: "user" | "environment" = facingMode) => {
@@ -1626,7 +1661,7 @@ export default function SaathPlay() {
               </div>
             )}
 
-            {/* Main Video / YouTube / Web Player (Video element always stays mounted for instant YouTube <-> Gallery switch!) */}
+            {/* Main Video / YouTube / Web Player */}
             <div className="bg-black rounded-2xl overflow-hidden border border-neutral-800 shadow-xl">
               {media.kind === "youtube" && (
                 <div
@@ -1753,30 +1788,41 @@ export default function SaathPlay() {
               )}
             </div>
 
-            {/* Partner Screen Stream */}
+            {/* Live Screen Share Box (Shows Partner's Screen OR Your Own Live Screen Preview) */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
               <div className="flex items-center justify-between mb-2">
                 <p className="text-xs text-neutral-400 flex items-center gap-1.5">
                   <Monitor className="w-3.5 h-3.5 text-sky-400" />
                   Partner Status: {partnerStatus}
                 </p>
-                {partnerScreenActive && (
+                {(partnerScreenActive || isSharingScreen) && (
                   <span className="text-[11px] bg-sky-500/20 text-sky-300 px-2 py-0.5 rounded-full flex items-center gap-1">
                     <Radio className="w-3 h-3 animate-pulse" />
-                    Live Screen
+                    {partnerScreenActive ? "Partner Live Screen" : "Tumhari Screen Live Hai"}
                   </span>
                 )}
               </div>
+
               {partnerScreenActive ? (
                 <video
                   ref={remoteScreenRef}
                   autoPlay
                   playsInline
-                  className="w-full max-h-64 rounded-xl bg-black object-contain"
+                  muted
+                  controls
+                  className="w-full max-h-72 rounded-xl bg-black object-contain border border-sky-500/40"
+                />
+              ) : isSharingScreen ? (
+                <video
+                  ref={localScreenPreviewRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full max-h-56 rounded-xl bg-black object-contain border border-sky-500/30"
                 />
               ) : (
                 <div className="w-full py-6 rounded-xl bg-neutral-950 border border-dashed border-neutral-800 text-center text-xs text-neutral-500">
-                  Partner abhi screen share nahi kar raha hai
+                  {screenNotice}
                 </div>
               )}
             </div>
