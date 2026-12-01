@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "app.netlify.saathplay.twa",
+        "sha256_cert_fingerprints": ["28:9C:1F:E0:97:B4:D8:8B:59:DC:B4:3C:88:87:A4:58:82:5A:A1:09:AF:B3:70:F9:7C:78:6F:BA:1C:89:3F:23"]
+      }
+    }]
