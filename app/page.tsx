@@ -144,7 +144,9 @@ export default function SaathPlay() {
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
         const targetPeer = channel === "video" ? videoPeerRef.current : screenPeerRef.current;
         if (targetPeer && candidate) {
-          await targetPeer.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+          await targetPeer
+            .addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit))
+            .catch(() => {});
         }
       }
     );
@@ -588,51 +590,4 @@ export default function SaathPlay() {
 
               <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
                 {messages.length === 0 && (
-                  <p className="text-xs text-neutral-500 text-center mt-12">
-                    Yahan message ya turant photo share karo...
-                  </p>
-                )}
-                {messages.map((m, i) => (
-                  <div
-                    key={i}
-                    className={`p-2.5 rounded-xl max-w-[85%] text-xs ${
-                      m.sender === "You"
-                        ? "ml-auto bg-rose-600 text-white"
-                        : "bg-neutral-800 text-neutral-200"
-                    }`}
-                  >
-                    {m.image && (
-                      <img src={m.image} alt="Shared" className="rounded-lg mb-1 max-h-40 object-cover" />
-                    )}
-                    {m.text && <p>{m.text}</p>}
-                    <span className="block text-[10px] opacity-70 mt-1 text-right">{m.time}</span>
-                  </div>
-                ))}
-              </div>
-
-              <form onSubmit={sendChat} className="flex items-center gap-2 pt-3 border-t border-neutral-800 mt-2">
-                <label className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300">
-                  <ImageIcon className="w-4 h-4" />
-                  <input type="file" accept="image/*" onChange={handlePhotoShare} className="hidden" />
-                </label>
-                <input
-                  type="text"
-                  placeholder="Message likho..."
-                  value={chatText}
-                  onChange={(e) => setChatText(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </form>
-            </div>
-          </div>
-        </main>
-      )}
-    </div>
-  );
-}
+                  <p className="text-xs text-neutral
