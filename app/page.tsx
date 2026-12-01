@@ -18,6 +18,7 @@ import {
   PhoneOff,
   Radio,
   Phone,
+  PhoneIncoming,
   Mic,
   MicOff,
   Camera,
@@ -27,6 +28,13 @@ import {
   SwitchCamera,
   Bell,
   BellRing,
+  MessageSquare,
+  Lock,
+  UserPlus,
+  UserCheck,
+  KeyRound,
+  LogOut,
+  Circle,
 } from "lucide-react";
 
 const SERVER_URL = "https://saathplay-server.onrender.com";
@@ -123,6 +131,34 @@ interface ChatMessage {
   time: string;
 }
 
+interface IncomingCallData {
+  offer: RTCSessionDescriptionInit;
+  callType: "audio" | "video";
+  targetRoom: string;
+  callerName?: string;
+  fromPrivate?: boolean;
+}
+
+interface PrivateAccount {
+  userId: string;
+  name: string;
+  password: string;
+  securityHint: string;
+  securityAnswer: string;
+}
+
+interface FriendItem {
+  userId: string;
+  name: string;
+  online: boolean;
+  inWatchRoom?: boolean;
+}
+
+interface FriendRequestItem {
+  fromId: string;
+  fromName: string;
+}
+
 const CAMERA_FILTERS = [
   { id: "normal", name: "Normal", css: "none", overlay: "none" },
   { id: "glow", name: "Soft Glow", css: "brightness(1.12) contrast(1.04) saturate(1.18)", overlay: "none" },
@@ -144,12 +180,31 @@ export default function SaathPlay() {
   const [copied, setCopied] = useState(false);
   const [partnerJoined, setPartnerJoined] = useState(false);
   const [partnerStatus, setPartnerStatus] = useState("Partner ka intezar...");
-
-  // Always-On Couple Channel & Collapsible "Private Room" Panel State
-  const [coupleCode, setCoupleCode] = useState("");
   const [notifEnabled, setNotifEnabled] = useState(false);
-  const [quickAlertMsg, setQuickAlertMsg] = useState("Miss You ❤️ SaathPlay par aao!");
-  const [showPrivatePanel, setShowPrivatePanel] = useState(false);
+
+  // Private Room Auth, Friends & Requests State
+  const [privateOpen, setPrivateOpen] = useState(false);
+  const [account, setAccount] = useState<PrivateAccount | null>(null);
+  const [isLoggedInPrivate, setIsLoggedInPrivate] = useState(false);
+  const [authView, setAuthView] = useState<"login" | "register" | "forgot">("login");
+
+  // Auth Form Inputs
+  const [authName, setAuthName] = useState("");
+  const [authUserId, setAuthUserId] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authHint, setAuthHint] = useState("Favourite colour / nickname?");
+  const [authAnswer, setAuthAnswer] = useState("");
+  const [resetNewPass, setResetNewPass] = useState("");
+
+  // Friends & Requests inside Private Room
+  const [friends, setFriends] = useState<FriendItem[]>([]);
+  const [friendRequests, setFriendRequests] = useState<FriendRequestItem[]>([]);
+  const [addFriendIdInput, setAddFriendIdInput] = useState("");
+  const [selectedFriendId, setSelectedFriendId] = useState<string>("");
+  const [privateMsgInput, setPrivateMsgInput] = useState("");
+  const [privateDirectMessages, setPrivateDirectMessages] = useState<
+    { from: string; text: string; time: string }[]
+  >([]);
 
   const defaultMp4 =
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
@@ -169,8 +224,9 @@ export default function SaathPlay() {
   const roomIdRef = useRef("");
   const joinedRef = useRef(false);
   const roomJoinedAtRef = useRef<number>(0);
-  const coupleCodeRef = useRef("");
   const partnerJoinedRef = useRef(false);
+  const accountRef = useRef<PrivateAccount | null>(null);
+  const friendsRef = useRef<FriendItem[]>([]);
   const mediaRef = useRef<ParsedMedia>(media);
   const lastYtTimeRef = useRef<number>(0);
 
@@ -189,13 +245,19 @@ export default function SaathPlay() {
 
   // Voice & Video Call State
   const [callMode, setCallMode] = useState<"none" | "audio" | "video">("none");
+  const [callStateText, setCallStateText] = useState("");
+  const [incomingCall, setIncomingCall] = useState<IncomingCallData | null>(null);
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
   const [partnerInCall, setPartnerInCall] = useState(false);
+
   const callPeerRef = useRef<RTCPeerConnection | null>(null);
+  const activeCallRoomRef = useRef<string>("");
   const localCallStreamRef = useRef<MediaStream | null>(null);
+  const remoteCallStreamRef = useRef<MediaStream | null>(null);
   const localCallVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteCallVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteCallAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Together Music Player State
   const [musicUrl, setMusicUrl] = useState("");
@@ -216,7 +278,7 @@ export default function SaathPlay() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
-  // Nudge, Chat & Reaction Picker State
+  // Toast, Room Chat & Reaction Picker State
   const [nudgeAlert, setNudgeAlert] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatText, setChatText] = useState("");
@@ -234,16 +296,126 @@ export default function SaathPlay() {
   }, [joined]);
 
   useEffect(() => {
-    coupleCodeRef.current = coupleCode;
-  }, [coupleCode]);
-
-  useEffect(() => {
     partnerJoinedRef.current = partnerJoined;
   }, [partnerJoined]);
 
   useEffect(() => {
+    accountRef.current = account;
+  }, [account]);
+
+  useEffect(() => {
+    friendsRef.current = friends;
+  }, [friends]);
+
+  useEffect(() => {
     mediaRef.current = media;
   }, [media]);
+
+  // Load saved Private Account, Friends & Requests from localStorage
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    if ("Notification" in window && Notification.permission === "granted") {
+      setNotifEnabled(true);
+    }
+
+    try {
+      const savedAcc = localStorage.getItem("saathplay_private_account");
+      if (savedAcc) {
+        const parsed: PrivateAccount = JSON.parse(savedAcc);
+        setAccount(parsed);
+        accountRef.current = parsed;
+        setAuthUserId(parsed.userId);
+        setAuthView("login");
+      } else {
+        setAuthView("register");
+      }
+
+      const savedFriends = localStorage.getItem("saathplay_friends");
+      if (savedFriends) {
+        const parsedFriends: FriendItem[] = JSON.parse(savedFriends).map((f: FriendItem) => ({
+          ...f,
+          online: false,
+          inWatchRoom: false,
+        }));
+        setFriends(parsedFriends);
+        friendsRef.current = parsedFriends;
+        if (parsedFriends.length > 0) setSelectedFriendId(parsedFriends[0].userId);
+      }
+
+      const savedReqs = localStorage.getItem("saathplay_friend_requests");
+      if (savedReqs) {
+        setFriendRequests(JSON.parse(savedReqs));
+      }
+    } catch {}
+
+    const params = new URLSearchParams(window.location.search);
+    const inviteRoom = params.get("room");
+    if (inviteRoom) {
+      setInputRoom(inviteRoom.toUpperCase());
+    }
+  }, []);
+
+  // Persist friends & requests updates
+  const saveFriendsList = (updated: FriendItem[]) => {
+    setFriends(updated);
+    friendsRef.current = updated;
+    localStorage.setItem(
+      "saathplay_friends",
+      JSON.stringify(updated.map(({ userId, name }) => ({ userId, name, online: false })))
+    );
+  };
+
+  const saveRequestsList = (updated: FriendRequestItem[]) => {
+    setFriendRequests(updated);
+    localStorage.setItem("saathplay_friend_requests", JSON.stringify(updated));
+  };
+
+  // Broadcast online presence heartbeat so added friends know when you are active!
+  useEffect(() => {
+    if (!socket || !account) return;
+    socket.emit("join-room", `USER_${account.userId}`);
+
+    const sendHeartbeat = () => {
+      friendsRef.current.forEach((f) => {
+        socket.emit("send-message", {
+          roomId: `USER_${f.userId}`,
+          presencePingFrom: account.userId,
+          presenceName: account.name,
+          inWatchRoom: joinedRef.current,
+          time: "",
+        });
+      });
+    };
+
+    sendHeartbeat();
+    const timer = setInterval(sendHeartbeat, 5000);
+    return () => clearInterval(timer);
+  }, [socket, account]);
+
+  // Attach call streams whenever call UI mounts
+  useEffect(() => {
+    if (callMode !== "none") {
+      if (localCallVideoRef.current && localCallStreamRef.current && callMode === "video") {
+        localCallVideoRef.current.srcObject = localCallStreamRef.current;
+        localCallVideoRef.current.play().catch(() => {});
+      }
+      if (remoteCallStreamRef.current) {
+        if (remoteCallVideoRef.current) {
+          remoteCallVideoRef.current.srcObject = remoteCallStreamRef.current;
+          remoteCallVideoRef.current.play().catch(() => {});
+        }
+        if (remoteCallAudioRef.current) {
+          remoteCallAudioRef.current.srcObject = remoteCallStreamRef.current;
+          remoteCallAudioRef.current.play().catch(() => {});
+        }
+      }
+    }
+  }, [callMode, partnerInCall]);
 
   useEffect(() => {
     if (partnerScreenActive && remoteScreenRef.current && remoteScreenStreamRef.current) {
@@ -375,28 +547,6 @@ export default function SaathPlay() {
     return () => clearInterval(interval);
   }, [media.kind, socket]);
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
-
-    if ("Notification" in window && Notification.permission === "granted") {
-      setNotifEnabled(true);
-    }
-
-    const savedCouple = localStorage.getItem("saathplay_couple_code") || "SAATH26";
-    setCoupleCode(savedCouple);
-    coupleCodeRef.current = savedCouple;
-
-    const params = new URLSearchParams(window.location.search);
-    const inviteRoom = params.get("room");
-    if (inviteRoom) {
-      setInputRoom(inviteRoom.toUpperCase());
-    }
-  }, []);
-
   const triggerSystemNotification = async (title: string, body: string, targetRoom?: string) => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
     if (Notification.permission !== "granted") return;
@@ -428,45 +578,10 @@ export default function SaathPlay() {
     const perm = await Notification.requestPermission();
     if (perm === "granted") {
       setNotifEnabled(true);
-      showToast("Phone Notifications ON ho gayi hain!");
-      triggerSystemNotification(
-        "SaathPlay Connected ❤️",
-        "Ab partner ka koi bhi message ya invite seedha notification mein aayega."
-      );
+      showToast("Alerts ON! Sirf incoming call ya video chalu hone par notification aayega.");
     } else {
       showToast("Phone Settings se SaathPlay ki Notification allow karo.");
     }
-  };
-
-  const handleSaveCoupleCode = (val: string) => {
-    const clean = val.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    setCoupleCode(clean);
-    coupleCodeRef.current = clean;
-    localStorage.setItem("saathplay_couple_code", clean);
-    if (socket && clean.length >= 3) {
-      socket.emit("join-room", `COUPLE_${clean}`);
-    }
-  };
-
-  const sendOfflinePartnerAlert = (customMsg?: string) => {
-    const msg = (customMsg || quickAlertMsg).trim();
-    if (!msg) return;
-    const channel = `COUPLE_${coupleCodeRef.current || "SAATH26"}`;
-    const activeRoom = roomIdRef.current || inputRoom.trim().toUpperCase() || "";
-
-    socket?.emit("send-nudge", {
-      roomId: channel,
-      message: msg,
-      inviteRoom: activeRoom,
-    });
-    socket?.emit("send-message", {
-      roomId: channel,
-      offlineAlertText: msg,
-      inviteRoom: activeRoom,
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    });
-
-    showToast("Partner ke phone par notification bhej diya gaya!");
   };
 
   const clearRemoteScreenView = (notifyCut = false) => {
@@ -489,14 +604,34 @@ export default function SaathPlay() {
     });
   };
 
+  const cleanupCallState = (toastText?: string) => {
+    localCallStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localCallStreamRef.current = null;
+    remoteCallStreamRef.current?.getTracks().forEach((t) => t.stop());
+    remoteCallStreamRef.current = null;
+    if (localCallVideoRef.current) localCallVideoRef.current.srcObject = null;
+    if (remoteCallVideoRef.current) remoteCallVideoRef.current.srcObject = null;
+    if (remoteCallAudioRef.current) remoteCallAudioRef.current.srcObject = null;
+
+    callPeerRef.current?.close();
+    callPeerRef.current = null;
+    activeCallRoomRef.current = "";
+    setCallMode("none");
+    setCallStateText("");
+    setPartnerInCall(false);
+    setIncomingCall(null);
+    if (toastText) showToast(toastText);
+  };
+
   useEffect(() => {
     const newSocket = io(SERVER_URL, { transports: ["websocket", "polling"] });
     setSocket(newSocket);
 
     newSocket.on("connect", () => {
       setConnected(true);
-      const savedCouple = localStorage.getItem("saathplay_couple_code") || "SAATH26";
-      newSocket.emit("join-room", `COUPLE_${savedCouple}`);
+      if (accountRef.current) {
+        newSocket.emit("join-room", `USER_${accountRef.current.userId}`);
+      }
       if (roomIdRef.current && joinedRef.current) {
         roomJoinedAtRef.current = Date.now();
         newSocket.emit("join-room", roomIdRef.current);
@@ -530,7 +665,6 @@ export default function SaathPlay() {
 
       if (localVideoStreamRef.current) {
         startLiveVideoBroadcast(newSocket, roomIdRef.current, localVideoStreamRef.current);
-        showToast("Ab tumhara video partner ke screen par live dikh raha hai!");
       }
 
       if (localScreenStreamRef.current) {
@@ -538,96 +672,152 @@ export default function SaathPlay() {
       }
     });
 
-    newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
-      if (!joinedRef.current) return;
-      markPartnerPresent();
-
-      if (data.type === "screen-stopped") {
-        clearRemoteScreenView(true);
-        return;
-      }
-
-      if (data.type.startsWith("music-")) {
-        const audio = audioRef.current;
-        isRemoteMusicAction.current = true;
-        if (data.type === "music-load" && data.url) {
-          setMusicUrl(data.url);
-          setShowMusicBar(true);
-          showToast("Partner ne saath sunne ke liye music lagaya!");
-        } else if (audio) {
-          if (data.type === "music-play") {
-            if (Math.abs(audio.currentTime - data.currentTime) > 1) audio.currentTime = data.currentTime;
-            audio.play().catch(() => {});
-          } else if (data.type === "music-pause") {
-            audio.currentTime = data.currentTime;
-            audio.pause();
-          } else if (data.type === "music-seek") {
-            audio.currentTime = data.currentTime;
-          }
-        }
-        setTimeout(() => {
-          isRemoteMusicAction.current = false;
-        }, 400);
-        return;
-      }
-
-      isRemoteAction.current = true;
-
-      if (data.type === "change-video" && data.url) {
-        resetMovieWebRTC();
-        const parsed = parseMediaUrl(data.url);
-        setMedia(parsed);
-        showToast("Partner ne naya video lagaya hai!");
-      } else if (mediaRef.current.kind === "youtube" && ytPlayerRef.current) {
-        const player = ytPlayerRef.current;
-        if (data.type === "play") {
-          if (typeof player.getCurrentTime === "function" && Math.abs((player.getCurrentTime() || 0) - data.currentTime) > 1.5) {
-            player.seekTo(data.currentTime, true);
-          }
-          player.playVideo?.();
-        } else if (data.type === "pause") {
-          if (typeof player.seekTo === "function" && data.currentTime > 0) {
-            player.seekTo(data.currentTime, true);
-          }
-          player.pauseVideo?.();
-        } else if (data.type === "seek") {
-          player.seekTo?.(data.currentTime, true);
-          lastYtTimeRef.current = data.currentTime;
-        }
-      } else if (mediaRef.current.kind === "video") {
-        const video = videoRef.current;
-        if (video) {
-          if (data.type === "play") {
-            if (!video.srcObject && Math.abs(video.currentTime - data.currentTime) > 0.8) {
-              video.currentTime = data.currentTime;
-            }
-            video.play().catch(() => {});
-          } else if (data.type === "pause") {
-            if (!video.srcObject) {
-              video.currentTime = data.currentTime;
-            }
-            video.pause();
-          } else if (data.type === "seek") {
-            if (!video.srcObject) {
-              video.currentTime = data.currentTime;
-            }
-          }
-        }
-      }
-
-      setTimeout(() => {
-        isRemoteAction.current = false;
-      }, 650);
-    });
-
     newSocket.on(
-      "webrtc-offer",
-      async (payload: { offer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
+      "video-action",
+      (data: { type: string; currentTime: number; url?: string; replyText?: string }) => {
+        if (data.type === "call-declined") {
+          cleanupCallState(data.replyText || "Partner ne call cut kar diya.");
+          return;
+        }
+        if (data.type === "call-ended") {
+          cleanupCallState("Call samapt ho gayi.");
+          return;
+        }
+
         if (!joinedRef.current) return;
         markPartnerPresent();
 
+        if (data.type === "screen-stopped") {
+          clearRemoteScreenView(true);
+          return;
+        }
+
+        if (data.type.startsWith("music-")) {
+          const audio = audioRef.current;
+          isRemoteMusicAction.current = true;
+          if (data.type === "music-load" && data.url) {
+            setMusicUrl(data.url);
+            setShowMusicBar(true);
+            showToast("Partner ne saath sunne ke liye music lagaya!");
+          } else if (audio) {
+            if (data.type === "music-play") {
+              if (Math.abs(audio.currentTime - data.currentTime) > 1) audio.currentTime = data.currentTime;
+              audio.play().catch(() => {});
+            } else if (data.type === "music-pause") {
+              audio.currentTime = data.currentTime;
+              audio.pause();
+            } else if (data.type === "music-seek") {
+              audio.currentTime = data.currentTime;
+            }
+          }
+          setTimeout(() => {
+            isRemoteMusicAction.current = false;
+          }, 400);
+          return;
+        }
+
+        isRemoteAction.current = true;
+
+        if (data.type === "change-video" && data.url) {
+          resetMovieWebRTC();
+          const parsed = parseMediaUrl(data.url);
+          setMedia(parsed);
+          showToast("Partner ne naya video lagaya hai!");
+          triggerSystemNotification(
+            "SaathPlay 🎬 Naya Video Laga Hai",
+            "Partner ne saath dekhne ke liye video lagaya hai!",
+            roomIdRef.current
+          );
+        } else if (mediaRef.current.kind === "youtube" && ytPlayerRef.current) {
+          const player = ytPlayerRef.current;
+          if (data.type === "play") {
+            if (typeof player.getCurrentTime === "function" && Math.abs((player.getCurrentTime() || 0) - data.currentTime) > 1.5) {
+              player.seekTo(data.currentTime, true);
+            }
+            player.playVideo?.();
+          } else if (data.type === "pause") {
+            if (typeof player.seekTo === "function" && data.currentTime > 0) {
+              player.seekTo(data.currentTime, true);
+            }
+            player.pauseVideo?.();
+          } else if (data.type === "seek") {
+            player.seekTo?.(data.currentTime, true);
+            lastYtTimeRef.current = data.currentTime;
+          }
+        } else if (mediaRef.current.kind === "video") {
+          const video = videoRef.current;
+          if (video) {
+            if (data.type === "play") {
+              if (!video.srcObject && Math.abs(video.currentTime - data.currentTime) > 0.8) {
+                video.currentTime = data.currentTime;
+              }
+              video.play().catch(() => {});
+            } else if (data.type === "pause") {
+              if (!video.srcObject) {
+                video.currentTime = data.currentTime;
+              }
+              video.pause();
+            } else if (data.type === "seek") {
+              if (!video.srcObject) {
+                video.currentTime = data.currentTime;
+              }
+            }
+          }
+        }
+
+        setTimeout(() => {
+          isRemoteAction.current = false;
+        }, 650);
+      }
+    );
+
+    // WebRTC Signaling
+    newSocket.on(
+      "webrtc-offer",
+      async (
+        payload:
+          | {
+              offer: RTCSessionDescriptionInit;
+              channel?: string;
+              callType?: "audio" | "video";
+              targetRoom?: string;
+              callerName?: string;
+              fromPrivate?: boolean;
+            }
+          | RTCSessionDescriptionInit
+      ) => {
         const offer = "offer" in payload ? payload.offer : payload;
         const channel = "channel" in payload && payload.channel ? payload.channel : "screen";
+
+        if (channel === "call") {
+          const cType: "audio" | "video" =
+            "callType" in payload && payload.callType === "audio" ? "audio" : "video";
+          const tRoom = ("targetRoom" in payload && payload.targetRoom) || roomIdRef.current || "";
+          const cName = ("callerName" in payload && payload.callerName) || "Partner";
+          const fromPrivate = Boolean("fromPrivate" in payload && payload.fromPrivate);
+
+          if (typeof navigator !== "undefined" && navigator.vibrate) {
+            navigator.vibrate([400, 200, 400, 200, 400]);
+          }
+
+          setIncomingCall({
+            offer,
+            callType: cType,
+            targetRoom: tRoom,
+            callerName: cName,
+            fromPrivate,
+          });
+
+          triggerSystemNotification(
+            cType === "video" ? `SaathPlay 📹 ${cName} Video Call` : `SaathPlay 📞 ${cName} Voice Call`,
+            "Call uthaane ke liye tap karo!",
+            fromPrivate ? "" : tRoom
+          );
+          return;
+        }
+
+        if (!joinedRef.current) return;
+        markPartnerPresent();
 
         if (channel === "video") {
           localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -636,26 +826,6 @@ export default function SaathPlay() {
         }
 
         const pc = setupPeer(newSocket, roomIdRef.current, channel);
-
-        if (channel === "call") {
-          try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-            localCallStreamRef.current = stream;
-            setCallMode("video");
-            if (localCallVideoRef.current) localCallVideoRef.current.srcObject = stream;
-            stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-          } catch {
-            try {
-              const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
-              localCallStreamRef.current = audioOnly;
-              setCallMode("audio");
-              audioOnly.getTracks().forEach((track) => pc.addTrack(track, audioOnly));
-            } catch {
-              showToast("Call ke liye Mic/Camera permission allow karo.");
-            }
-          }
-        }
-
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -675,6 +845,10 @@ export default function SaathPlay() {
             ? callPeerRef.current
             : screenPeerRef.current;
         if (targetPeer) {
+          if (channel === "call") {
+            setPartnerInCall(true);
+            setCallStateText("Connected");
+          }
           await targetPeer.setRemoteDescription(new RTCSessionDescription(answer));
         }
       }
@@ -697,22 +871,23 @@ export default function SaathPlay() {
       }
     );
 
-    newSocket.on("receive-nudge", (data: { message: string; inviteRoom?: string }) => {
+    newSocket.on("receive-nudge", (data: { message: string }) => {
       if (typeof navigator !== "undefined" && navigator.vibrate) {
-        navigator.vibrate([250, 100, 250, 100, 300]);
+        navigator.vibrate([200, 100, 200]);
       }
-      const alertText = data.message || "Partner ne tumhe yaad kiya! ❤️";
+      const alertText = data.message || "Miss you! ❤️";
       showToast(alertText);
-      triggerSystemNotification(
-        "SaathPlay ❤️ Partner Alert",
-        data.inviteRoom ? `${alertText} (Room: ${data.inviteRoom})` : alertText,
-        data.inviteRoom
-      );
-      if (data.inviteRoom && !roomIdRef.current) {
-        setInputRoom(data.inviteRoom);
-      }
+      setPrivateDirectMessages((prev) => [
+        ...prev,
+        {
+          from: "Partner",
+          text: alertText,
+          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        },
+      ]);
     });
 
+    // Room Chat + Private Friend Requests + Presence Heartbeats
     newSocket.on(
       "receive-message",
       (
@@ -720,20 +895,68 @@ export default function SaathPlay() {
           reactionTargetId?: string;
           emoji?: string;
           syncMediaUrl?: string;
-          offlineAlertText?: string;
-          inviteRoom?: string;
           screenStopped?: boolean;
+          friendRequestFrom?: { userId: string; name: string };
+          friendAcceptedBy?: { userId: string; name: string };
+          presencePingFrom?: string;
+          presenceName?: string;
+          inWatchRoom?: boolean;
         }
       ) => {
-        if (data.screenStopped) {
-          clearRemoteScreenView(true);
+        // 1. Live Presence Update for Friends List
+        if (data.presencePingFrom) {
+          setFriends((prev) => {
+            const exists = prev.some((f) => f.userId === data.presencePingFrom);
+            if (!exists) return prev;
+            const updated = prev.map((f) =>
+              f.userId === data.presencePingFrom
+                ? {
+                    ...f,
+                    name: data.presenceName || f.name,
+                    online: true,
+                    inWatchRoom: Boolean(data.inWatchRoom),
+                  }
+                : f
+            );
+            friendsRef.current = updated;
+            return updated;
+          });
           return;
         }
 
-        if (data.offlineAlertText) {
-          if (data.inviteRoom && !roomIdRef.current) {
-            setInputRoom(data.inviteRoom);
-          }
+        // 2. Incoming Friend Request inside Private Room
+        if (data.friendRequestFrom) {
+          const req = data.friendRequestFrom;
+          setFriendRequests((prev) => {
+            if (prev.some((r) => r.fromId === req.userId)) return prev;
+            const next = [...prev, { fromId: req.userId, fromName: req.name }];
+            localStorage.setItem("saathplay_friend_requests", JSON.stringify(next));
+            return next;
+          });
+          showToast(`${req.name} ne Private Room mein friend request bheji hai!`);
+          return;
+        }
+
+        // 3. Friend Request Accepted Notification
+        if (data.friendAcceptedBy) {
+          const acc = data.friendAcceptedBy;
+          setFriends((prev) => {
+            if (prev.some((f) => f.userId === acc.userId)) return prev;
+            const next = [...prev, { userId: acc.userId, name: acc.name, online: true }];
+            friendsRef.current = next;
+            localStorage.setItem(
+              "saathplay_friends",
+              JSON.stringify(next.map(({ userId, name }) => ({ userId, name, online: false })))
+            );
+            return next;
+          });
+          setSelectedFriendId(acc.userId);
+          showToast(`${acc.name} ne tumhari request accept kar li!`);
+          return;
+        }
+
+        if (data.screenStopped) {
+          clearRemoteScreenView(true);
           return;
         }
 
@@ -745,6 +968,11 @@ export default function SaathPlay() {
             resetMovieWebRTC();
             setMedia(parseMediaUrl(data.syncMediaUrl));
             showToast("Partner ne naya video lagaya hai!");
+            triggerSystemNotification(
+              "SaathPlay 🎬 Video Chalu Hua",
+              "Partner ne saath dekhne ke liye video lagaya hai!",
+              roomIdRef.current
+            );
           }
           return;
         }
@@ -767,16 +995,6 @@ export default function SaathPlay() {
         const msgId = data.id || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         setMessages((prev) => [...prev, { ...data, id: msgId, sender: "Partner", reactions: [] }]);
 
-        const notifBody = data.isSnap
-          ? "Live filter snap bheja hai 📸"
-          : data.audio
-          ? "Voice note bheja hai 🎤"
-          : data.image
-          ? "Photo bheji hai 🖼️"
-          : data.text || "Naya message aaya hai ❤️";
-
-        triggerSystemNotification("SaathPlay • Partner", notifBody, roomIdRef.current);
-
         if (data.isSnap) showToast("Partner ne live filter snap bheja!");
         else if (data.audio) showToast("Partner ne voice note bheja!");
       }
@@ -786,6 +1004,146 @@ export default function SaathPlay() {
       newSocket.disconnect();
     };
   }, []);
+
+  // Private Room Auth Handlers (Create Account, Login, Forgot Password)
+  const handleCreatePrivateAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authName.trim() || !authPassword.trim() || !authAnswer.trim()) {
+      showToast("Naam, Password aur Security Answer teeno bharo.");
+      return;
+    }
+    const generatedId =
+      authUserId.trim().toUpperCase().replace(/[^A-Z0-9]/g, "") ||
+      `SP${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const newAcc: PrivateAccount = {
+      userId: generatedId,
+      name: authName.trim(),
+      password: authPassword.trim(),
+      securityHint: authHint.trim() || "Secret Answer",
+      securityAnswer: authAnswer.trim().toLowerCase(),
+    };
+
+    localStorage.setItem("saathplay_private_account", JSON.stringify(newAcc));
+    setAccount(newAcc);
+    accountRef.current = newAcc;
+    setIsLoggedInPrivate(true);
+    setAuthPassword("");
+    socket?.emit("join-room", `USER_${newAcc.userId}`);
+    showToast(`Private Account ban gaya! Tumhari ID: ${newAcc.userId}`);
+  };
+
+  const handlePrivateLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!account) {
+      setAuthView("register");
+      return;
+    }
+    if (authPassword.trim() !== account.password) {
+      showToast("Galat password! Bhool gaye ho toh Forgot Password dabao.");
+      return;
+    }
+    setIsLoggedInPrivate(true);
+    setAuthPassword("");
+    socket?.emit("join-room", `USER_${account.userId}`);
+    showToast(`Welcome back, ${account.name}!`);
+  };
+
+  const handleForgotPasswordReset = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!account) return;
+    if (authAnswer.trim().toLowerCase() !== account.securityAnswer) {
+      showToast("Security answer match nahi hua!");
+      return;
+    }
+    if (resetNewPass.trim().length < 3) {
+      showToast("Kam se kam 3 akshar ka naya password rakho.");
+      return;
+    }
+    const updatedAcc: PrivateAccount = {
+      ...account,
+      password: resetNewPass.trim(),
+    };
+    localStorage.setItem("saathplay_private_account", JSON.stringify(updatedAcc));
+    setAccount(updatedAcc);
+    accountRef.current = updatedAcc;
+    setIsLoggedInPrivate(true);
+    setResetNewPass("");
+    setAuthAnswer("");
+    showToast("Password reset ho gaya aur login ho gaye!");
+  };
+
+  // Friend Request Send / Accept / Decline inside Private Room
+  const sendFriendRequest = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!account || !socket) return;
+    const targetId = addFriendIdInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!targetId || targetId === account.userId) {
+      showToast("Partner ki sahi User ID dalo.");
+      return;
+    }
+    if (friends.some((f) => f.userId === targetId)) {
+      showToast("Yeh friend pehle se added hai!");
+      return;
+    }
+
+    socket.emit("send-message", {
+      roomId: `USER_${targetId}`,
+      friendRequestFrom: { userId: account.userId, name: account.name },
+      time: "",
+    });
+    setAddFriendIdInput("");
+    showToast(`${targetId} ko friend request bhej di gayi!`);
+  };
+
+  const acceptFriendRequest = (req: FriendRequestItem) => {
+    if (!account || !socket) return;
+    const updatedFriends = [
+      ...friends.filter((f) => f.userId !== req.fromId),
+      { userId: req.fromId, name: req.fromName, online: true },
+    ];
+    saveFriendsList(updatedFriends);
+    setSelectedFriendId(req.fromId);
+
+    const remainingReqs = friendRequests.filter((r) => r.fromId !== req.fromId);
+    saveRequestsList(remainingReqs);
+
+    socket.emit("send-message", {
+      roomId: `USER_${req.fromId}`,
+      friendAcceptedBy: { userId: account.userId, name: account.name },
+      time: "",
+    });
+    showToast(`${req.fromName} ab tumhari friend list mein add ho gaye!`);
+  };
+
+  const declineFriendRequest = (fromId: string) => {
+    saveRequestsList(friendRequests.filter((r) => r.fromId !== fromId));
+  };
+
+  const sendPrivateNudgeOrMsg = (textToSend?: string) => {
+    const msg = (textToSend || privateMsgInput).trim();
+    const target = friends.find((f) => f.userId === selectedFriendId) || friends[0];
+    if (!msg) return;
+    if (!target) {
+      showToast("Pehle kisi friend ko add karo.");
+      return;
+    }
+
+    socket?.emit("send-nudge", {
+      roomId: `USER_${target.userId}`,
+      message: `${account?.name || "Partner"}: ${msg}`,
+    });
+    setPrivateDirectMessages((prev) => [
+      ...prev,
+      {
+        from: "You",
+        text: msg,
+        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      },
+    ]);
+    if (!textToSend) setPrivateMsgInput("");
+    showToast(`${target.name} ko bhej diya!`);
+  };
 
   const setupPeer = (sock: Socket, activeRoom: string, channel: string) => {
     const pc = new RTCPeerConnection({
@@ -823,13 +1181,24 @@ export default function SaathPlay() {
           videoRef.current.play().catch(() => {});
         }
         showToast("Partner apna gallery video live dikha raha hai!");
+        triggerSystemNotification(
+          "SaathPlay 🎥 Gallery Movie Live",
+          "Partner ne gallery se video chalu kiya hai!",
+          roomIdRef.current
+        );
       } else if (channel === "call") {
+        const incomingStream = event.streams[0];
+        remoteCallStreamRef.current = incomingStream;
         setPartnerInCall(true);
+        setCallStateText("Connected");
         if (remoteCallVideoRef.current) {
-          remoteCallVideoRef.current.srcObject = event.streams[0];
+          remoteCallVideoRef.current.srcObject = incomingStream;
           remoteCallVideoRef.current.play().catch(() => {});
         }
-        showToast("Partner call par jud gaya hai!");
+        if (remoteCallAudioRef.current) {
+          remoteCallAudioRef.current.srcObject = incomingStream;
+          remoteCallAudioRef.current.play().catch(() => {});
+        }
       } else {
         const incomingStream = event.streams[0];
         remoteScreenStreamRef.current = incomingStream;
@@ -875,15 +1244,49 @@ export default function SaathPlay() {
     sock.emit("webrtc-offer", { roomId: activeRoom, offer, channel: "screen" });
   };
 
-  const startCall = async (mode: "audio" | "video") => {
-    if (!socket || !roomIdRef.current) return;
+  // Start Voice/Video Call ONLY if partner/friend is actually joined/online!
+  const startCall = async (mode: "audio" | "video", fromPrivatePanel = false) => {
+    if (!socket) return;
+
+    let targetRoom = "";
+    let callerLabel = account?.name || "Partner";
+
+    if (fromPrivatePanel) {
+      const targetFriend = friends.find((f) => f.userId === selectedFriendId) || friends[0];
+      if (!targetFriend) {
+        showToast("Pehle Private Room mein kisi friend ko add karo.");
+        return;
+      }
+      if (!targetFriend.online) {
+        showToast(`${targetFriend.name} abhi online nahi hai, call nahi lag sakti.`);
+        return;
+      }
+      targetRoom = `USER_${targetFriend.userId}`;
+    } else {
+      if (!partnerJoinedRef.current) {
+        showToast("Abhi room mein partner join nahi hai — pehle partner ko join karne do.");
+        return;
+      }
+      targetRoom = roomIdRef.current;
+    }
+
+    if (!targetRoom) return;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
         video: mode === "video",
       });
+
+      if (mode === "audio") {
+        stream.getVideoTracks().forEach((t) => t.stop());
+      }
+
       localCallStreamRef.current = stream;
+      activeCallRoomRef.current = targetRoom;
       setCallMode(mode);
+      setCallStateText("Ringing...");
+      setPartnerInCall(false);
       setMicMuted(false);
       setCamOff(mode === "audio");
 
@@ -891,15 +1294,91 @@ export default function SaathPlay() {
         localCallVideoRef.current.srcObject = stream;
       }
 
-      const pc = setupPeer(socket, roomIdRef.current, "call");
+      const pc = setupPeer(socket, targetRoom, "call");
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      socket.emit("webrtc-offer", { roomId: roomIdRef.current, offer, channel: "call" });
-      showToast(mode === "video" ? "Video Call connect ho rahi hai..." : "Voice Call connect ho rahi hai...");
+      socket.emit("webrtc-offer", {
+        roomId: targetRoom,
+        offer,
+        channel: "call",
+        callType: mode,
+        targetRoom: fromPrivatePanel && account ? `USER_${account.userId}` : targetRoom,
+        callerName: callerLabel,
+        fromPrivate: fromPrivatePanel,
+      });
     } catch {
-      showToast("Camera/Mic permission allow karo.");
+      showToast(
+        mode === "audio"
+          ? "Voice Call ke liye Mic permission allow karo."
+          : "Video Call ke liye Camera/Mic allow karo."
+      );
+    }
+  };
+
+  const acceptIncomingCall = async () => {
+    if (!incomingCall || !socket) return;
+    const { offer, callType, targetRoom } = incomingCall;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: callType === "video",
+      });
+
+      if (callType === "audio") {
+        stream.getVideoTracks().forEach((t) => t.stop());
+      }
+
+      localCallStreamRef.current = stream;
+      activeCallRoomRef.current = targetRoom;
+      setCallMode(callType);
+      setCallStateText("Connected");
+      setPartnerInCall(true);
+      setMicMuted(false);
+      setCamOff(callType === "audio");
+      setIncomingCall(null);
+
+      if (callType === "video" && localCallVideoRef.current) {
+        localCallVideoRef.current.srcObject = stream;
+      }
+
+      const pc = setupPeer(socket, targetRoom, "call");
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      socket.emit("webrtc-answer", {
+        roomId: targetRoom,
+        answer,
+        channel: "call",
+      });
+    } catch {
+      showToast(
+        callType === "audio"
+          ? "Call uthaane ke liye Mic permission allow karo."
+          : "Video Call uthaane ke liye Camera/Mic allow karo."
+      );
+    }
+  };
+
+  const declineIncomingCall = (customReply?: string) => {
+    if (!incomingCall || !socket) {
+      setIncomingCall(null);
+      return;
+    }
+    socket.emit("video-action", {
+      roomId: incomingCall.targetRoom,
+      type: "call-declined",
+      currentTime: 0,
+      replyText: customReply || "Partner ne call cut kar diya.",
+    });
+    setIncomingCall(null);
+    if (customReply) {
+      showToast(`Bhej diya: "${customReply}"`);
     }
   };
 
@@ -912,19 +1391,21 @@ export default function SaathPlay() {
 
   const toggleCam = () => {
     const stream = localCallStreamRef.current;
-    if (!stream) return;
+    if (!stream || callMode !== "video") return;
     stream.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
     setCamOff((prev) => !prev);
   };
 
   const endCall = () => {
-    localCallStreamRef.current?.getTracks().forEach((t) => t.stop());
-    localCallStreamRef.current = null;
-    callPeerRef.current?.close();
-    callPeerRef.current = null;
-    setCallMode("none");
-    setPartnerInCall(false);
-    showToast("Call disconnect ho gayi.");
+    const targetRoom = activeCallRoomRef.current || roomIdRef.current;
+    if (socket && targetRoom) {
+      socket.emit("video-action", {
+        roomId: targetRoom,
+        type: "call-ended",
+        currentTime: 0,
+      });
+    }
+    cleanupCallState("Call disconnect ho gayi.");
   };
 
   const showToast = (msg: string) => {
@@ -1265,15 +1746,6 @@ export default function SaathPlay() {
     setActiveReactionMsgId(null);
   };
 
-  const sendNudge = (msg: string) => {
-    if (roomId) {
-      socket?.emit("send-nudge", { roomId, message: msg, inviteRoom: roomId });
-    }
-    const channel = `COUPLE_${coupleCodeRef.current || "SAATH26"}`;
-    socket?.emit("send-nudge", { roomId: channel, message: msg, inviteRoom: roomId });
-    showToast("Partner ke phone par notification bhej diya!");
-  };
-
   const sendChat = (e: React.FormEvent) => {
     e.preventDefault();
     if (!chatText.trim()) return;
@@ -1318,10 +1790,165 @@ export default function SaathPlay() {
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 font-sans">
+      <audio ref={remoteCallAudioRef} autoPlay playsInline className="hidden" />
+
       {nudgeAlert && (
         <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 bg-rose-600 text-white px-5 py-3 rounded-full shadow-lg flex items-center gap-2 animate-bounce">
           <Heart className="w-5 h-5 fill-white" />
           <span className="text-sm font-medium">{nudgeAlert}</span>
+        </div>
+      )}
+
+      {/* Full Incoming Call Modal (Accept / Decline / "Call you back later") */}
+      {incomingCall && (
+        <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-neutral-900 border border-rose-500/40 rounded-3xl p-6 text-center space-y-6 shadow-2xl">
+            <div className="mx-auto w-16 h-16 rounded-full bg-rose-600/20 border border-rose-500/50 flex items-center justify-center animate-pulse">
+              {incomingCall.callType === "video" ? (
+                <Video className="w-8 h-8 text-rose-400" />
+              ) : (
+                <PhoneIncoming className="w-8 h-8 text-emerald-400" />
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <h3 className="text-lg font-bold">
+                {incomingCall.callType === "video" ? "Incoming Video Call" : "Incoming Voice Call"}
+              </h3>
+              <p className="text-xs text-neutral-400">
+                {incomingCall.callerName || "Partner"} call kar raha hai
+              </p>
+            </div>
+
+            <div className="flex items-center justify-center gap-6 pt-2">
+              <button
+                type="button"
+                onClick={() => declineIncomingCall("Partner ne call cut kar diya.")}
+                className="flex flex-col items-center gap-1.5"
+              >
+                <span className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-500 flex items-center justify-center text-white shadow-lg">
+                  <PhoneOff className="w-6 h-6" />
+                </span>
+                <span className="text-xs text-neutral-300">Kaato</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={acceptIncomingCall}
+                className="flex flex-col items-center gap-1.5"
+              >
+                <span className="w-14 h-14 rounded-full bg-emerald-600 hover:bg-emerald-500 flex items-center justify-center text-white shadow-lg animate-bounce">
+                  <Phone className="w-6 h-6" />
+                </span>
+                <span className="text-xs text-emerald-300 font-medium">Uthao</span>
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-neutral-800 space-y-2">
+              <p className="text-[11px] text-neutral-500">Abhi baat nahi kar sakte toh reply bhejo:</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => declineIncomingCall("Call you back later 📞")}
+                  className="px-3.5 py-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 flex items-center gap-1.5"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 text-rose-400" />
+                  Call you back later
+                </button>
+                <button
+                  type="button"
+                  onClick={() => declineIncomingCall("5 min mein call karta/karti hu ❤️")}
+                  className="px-3.5 py-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200"
+                >
+                  5 min mein call ❤️
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Active Private Room Call Overlay */}
+      {!joined && callMode !== "none" && (
+        <div className="fixed inset-0 z-40 bg-neutral-950/95 backdrop-blur flex flex-col items-center justify-center p-4">
+          <div className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-3xl p-5 space-y-5 text-center">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-emerald-400 font-medium flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 animate-pulse" />
+                {callMode === "video" ? "Private Video Call" : "Private Voice Call"}
+              </span>
+              <span className="text-xs text-neutral-400">{callStateText}</span>
+            </div>
+
+            {callMode === "video" ? (
+              <div className="relative w-full aspect-[3/4] rounded-2xl overflow-hidden bg-black border border-neutral-800">
+                <video
+                  ref={remoteCallVideoRef}
+                  autoPlay
+                  playsInline
+                  className="w-full h-full object-cover"
+                />
+                {!partnerInCall && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center text-neutral-400 text-xs gap-2">
+                    <Video className="w-8 h-8 text-rose-500 animate-pulse" />
+                    <span>Partner ke uthaane ka intezar...</span>
+                  </div>
+                )}
+                <div className="absolute bottom-3 right-3 w-24 h-32 rounded-xl overflow-hidden bg-neutral-900 border border-neutral-700 shadow-lg">
+                  <video
+                    ref={localCallVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="py-12 flex flex-col items-center justify-center space-y-3">
+                <div className="w-20 h-20 rounded-full bg-emerald-600/20 border border-emerald-500/40 flex items-center justify-center">
+                  <Phone className="w-9 h-9 text-emerald-400 animate-pulse" />
+                </div>
+                <h3 className="text-base font-semibold">Voice Call</h3>
+                <p className="text-xs text-neutral-400">
+                  {partnerInCall ? "Baat chalu hai (Camera OFF)" : "Ring ja rahi hai..."}
+                </p>
+              </div>
+            )}
+
+            <div className="flex items-center justify-center gap-4 pt-2">
+              <button
+                type="button"
+                onClick={toggleMic}
+                className={`p-3.5 rounded-full ${
+                  micMuted ? "bg-amber-600 text-white" : "bg-neutral-800 text-neutral-200"
+                }`}
+              >
+                {micMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              </button>
+
+              {callMode === "video" && (
+                <button
+                  type="button"
+                  onClick={toggleCam}
+                  className={`p-3.5 rounded-full ${
+                    camOff ? "bg-amber-600 text-white" : "bg-neutral-800 text-neutral-200"
+                  }`}
+                >
+                  {camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={endCall}
+                className="px-6 py-3.5 rounded-full bg-red-600 hover:bg-red-500 text-white text-sm font-medium flex items-center gap-2"
+              >
+                <PhoneOff className="w-4 h-4" />
+                End Call
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1423,7 +2050,7 @@ export default function SaathPlay() {
             className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full transition ${
               notifEnabled
                 ? "bg-emerald-600/20 text-emerald-300 border border-emerald-500/30"
-                : "bg-rose-600/20 text-rose-300 border border-rose-500/40 animate-pulse"
+                : "bg-rose-600/20 text-rose-300 border border-rose-500/40"
             }`}
           >
             {notifEnabled ? <BellRing className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
@@ -1452,7 +2079,7 @@ export default function SaathPlay() {
           <div className="text-center space-y-2">
             <h2 className="text-2xl font-semibold">Ek Saath Dekho, Kahin Se Bhi</h2>
             <p className="text-sm text-neutral-400">
-              Movies, YouTube, Music, Video Call, Voice Call aur Filter Snaps — sab ek private room mein.
+              Apna watch room banao ya password-protected Private Room mein partner se connect karo.
             </p>
           </div>
 
@@ -1462,7 +2089,7 @@ export default function SaathPlay() {
               className="w-full py-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 font-medium transition flex items-center justify-center gap-2"
             >
               <Users className="w-5 h-5" />
-              Naya Private Room Banao
+              Naya Watch Room Banao
             </button>
 
             <div className="relative flex items-center justify-center">
@@ -1488,74 +2115,369 @@ export default function SaathPlay() {
             </div>
           </div>
 
-          {/* Clean "Private Room" Button (Opens Direct Notification & Couple ID Panel on Tap) */}
+          {/* Password-Protected "Private Room" Button & Modal/Panel */}
           <div className="space-y-3">
             <button
               type="button"
-              onClick={() => setShowPrivatePanel((prev) => !prev)}
-              className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-sm font-medium text-neutral-200 transition flex items-center justify-center gap-2"
+              onClick={() => setPrivateOpen((prev) => !prev)}
+              className="w-full py-3.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-rose-500/30 text-sm font-medium text-rose-300 transition flex items-center justify-center gap-2"
             >
-              <Heart className="w-4 h-4 text-rose-500" />
+              <Lock className="w-4 h-4 text-rose-500" />
               <span>Private Room</span>
+              {friendRequests.length > 0 && (
+                <span className="ml-1 px-2 py-0.5 text-[10px] rounded-full bg-rose-600 text-white font-bold">
+                  {friendRequests.length} New
+                </span>
+              )}
             </button>
 
-            {showPrivatePanel && (
-              <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-3.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
-                    <BellRing className="w-4 h-4 text-rose-500" />
-                    Partner ko Direct Notification Bhejo
-                  </h3>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-neutral-400">Couple ID:</span>
-                    <input
-                      type="text"
-                      value={coupleCode}
-                      onChange={(e) => handleSaveCoupleCode(e.target.value)}
-                      className="w-20 px-2 py-0.5 rounded bg-neutral-950 border border-neutral-700 text-xs font-mono text-center text-rose-400 uppercase"
-                    />
+            {privateOpen && (
+              <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-5 space-y-4">
+                {!isLoggedInPrivate ? (
+                  /* Login / Register / Forgot Password Screen */
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+                      <h3 className="text-sm font-semibold flex items-center gap-2 text-rose-300">
+                        <Lock className="w-4 h-4 text-rose-500" />
+                        {authView === "login"
+                          ? "Private Room Login"
+                          : authView === "register"
+                          ? "Naya Private Account Banao"
+                          : "Password Reset (Forgot)"}
+                      </h3>
+                      {account && (
+                        <div className="flex gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setAuthView("login")}
+                            className={authView === "login" ? "text-rose-400 font-semibold" : "text-neutral-400"}
+                          >
+                            Login
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAuthView("forgot")}
+                            className={authView === "forgot" ? "text-rose-400 font-semibold" : "text-neutral-400"}
+                          >
+                            Forgot?
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {authView === "register" && (
+                      <form onSubmit={handleCreatePrivateAccount} className="space-y-3">
+                        <input
+                          type="text"
+                          placeholder="Apna Naam (jaise: Maneesh)"
+                          value={authName}
+                          onChange={(e) => setAuthName(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Custom ID (optional, jaise: MANEESH01)"
+                          value={authUserId}
+                          onChange={(e) => setAuthUserId(e.target.value.toUpperCase())}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs font-mono uppercase focus:outline-none focus:border-rose-500"
+                        />
+                        <input
+                          type="password"
+                          placeholder="Private Room Password set karo"
+                          value={authPassword}
+                          onChange={(e) => setAuthPassword(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Security Question (Forgot ke liye)"
+                          value={authHint}
+                          onChange={(e) => setAuthHint(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Security Answer (jaise: Red / Roshani)"
+                          value={authAnswer}
+                          onChange={(e) => setAuthAnswer(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <button
+                          type="submit"
+                          className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold"
+                        >
+                          Account Banao & Enter Karo
+                        </button>
+                      </form>
+                    )}
+
+                    {authView === "login" && account && (
+                      <form onSubmit={handlePrivateLogin} className="space-y-3">
+                        <div className="px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs flex justify-between">
+                          <span className="text-neutral-400">Account:</span>
+                          <span className="font-mono font-bold text-rose-400">
+                            {account.name} ({account.userId})
+                          </span>
+                        </div>
+                        <input
+                          type="password"
+                          placeholder="Apna Password dalo..."
+                          value={authPassword}
+                          onChange={(e) => setAuthPassword(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <button
+                          type="submit"
+                          className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold"
+                        >
+                          Unlock Private Room
+                        </button>
+                        <div className="flex items-center justify-between pt-1 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setAuthView("forgot")}
+                            className="text-rose-400 hover:underline flex items-center gap-1"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            Forgot Password?
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAuthView("register")}
+                            className="text-neutral-400 hover:underline"
+                          >
+                            Naya Account Banao
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {authView === "forgot" && account && (
+                      <form onSubmit={handleForgotPasswordReset} className="space-y-3">
+                        <p className="text-xs text-neutral-400">
+                          Question: <span className="text-neutral-200 font-medium">{account.securityHint}</span>
+                        </p>
+                        <input
+                          type="text"
+                          placeholder="Apna Security Answer likho..."
+                          value={authAnswer}
+                          onChange={(e) => setAuthAnswer(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <input
+                          type="password"
+                          placeholder="Naya Password set karo..."
+                          value={resetNewPass}
+                          onChange={(e) => setResetNewPass(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <button
+                          type="submit"
+                          className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold"
+                        >
+                          Password Reset & Login Karo
+                        </button>
+                      </form>
+                    )}
                   </div>
-                </div>
-                <p className="text-xs text-neutral-400">
-                  Partner room mein na bhi ho tab bhi uske phone par turant notification aur vibration jayegi:
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {["Miss You ❤️", "SaathPlay par aao!", "Movie dekhein? 🎬", "Free ho toh call karo 📞"].map(
-                    (preset) => (
+                ) : (
+                  /* Unlocked Private Room Dashboard (Friends, Requests, Online Status, Calls & Miss You Nudges) */
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between border-b border-neutral-800 pb-2.5">
+                      <div>
+                        <p className="text-xs font-semibold text-neutral-100">{account?.name}</p>
+                        <p className="text-[11px] text-neutral-400">
+                          My ID: <span className="font-mono text-rose-400 font-bold">{account?.userId}</span>
+                        </p>
+                      </div>
                       <button
-                        key={preset}
                         type="button"
-                        onClick={() => sendOfflinePartnerAlert(preset)}
-                        className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-rose-600/30 text-xs transition"
+                        onClick={() => setIsLoggedInPrivate(false)}
+                        className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-[11px] text-neutral-300 flex items-center gap-1"
                       >
-                        {preset}
+                        <LogOut className="w-3 h-3" />
+                        Lock
                       </button>
-                    )
-                  )}
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="Apna message likho..."
-                    value={quickAlertMsg}
-                    onChange={(e) => setQuickAlertMsg(e.target.value)}
-                    className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => sendOfflinePartnerAlert()}
-                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium flex items-center gap-1"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    Notify
-                  </button>
-                </div>
+                    </div>
+
+                    {/* New Friend Requests Section */}
+                    {friendRequests.length > 0 && (
+                      <div className="p-3 rounded-xl bg-rose-600/10 border border-rose-500/30 space-y-2">
+                        <p className="text-xs font-semibold text-rose-300">
+                          New Friend Requests ({friendRequests.length})
+                        </p>
+                        {friendRequests.map((req) => (
+                          <div
+                            key={req.fromId}
+                            className="flex items-center justify-between bg-neutral-950 px-3 py-2 rounded-lg text-xs"
+                          >
+                            <span>
+                              {req.fromName} <span className="text-neutral-500">({req.fromId})</span>
+                            </span>
+                            <div className="flex gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => acceptFriendRequest(req)}
+                                className="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px]"
+                              >
+                                Accept
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => declineFriendRequest(req.fromId)}
+                                className="px-2 py-1 rounded bg-neutral-800 text-neutral-300 text-[11px]"
+                              >
+                                X
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Add New Friend by ID */}
+                    <form onSubmit={sendFriendRequest} className="flex gap-2">
+                      <input
+                        type="text"
+                        placeholder="Friend ki ID dalo (jaise: SP4821)"
+                        value={addFriendIdInput}
+                        onChange={(e) => setAddFriendIdInput(e.target.value.toUpperCase())}
+                        className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs font-mono uppercase focus:outline-none focus:border-rose-500"
+                      />
+                      <button
+                        type="submit"
+                        className="px-3 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-medium flex items-center gap-1"
+                      >
+                        <UserPlus className="w-3.5 h-3.5 text-rose-400" />
+                        Add
+                      </button>
+                    </form>
+
+                    {/* Added Friends List + Live Online/Active Status */}
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] text-neutral-400 flex items-center gap-1">
+                        <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        Added Friends ({friends.length})
+                      </p>
+                      {friends.length === 0 ? (
+                        <p className="text-xs text-neutral-500 bg-neutral-950 p-3 rounded-xl text-center">
+                          Abhi koi friend add nahi hai — apni ID ({account?.userId}) partner ko bhejo ya unki ID add karo.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {friends.map((f) => (
+                            <button
+                              key={f.userId}
+                              type="button"
+                              onClick={() => setSelectedFriendId(f.userId)}
+                              className={`w-full px-3 py-2.5 rounded-xl border text-left flex items-center justify-between text-xs transition ${
+                                selectedFriendId === f.userId
+                                  ? "bg-neutral-800 border-rose-500/50"
+                                  : "bg-neutral-950 border-neutral-800"
+                              }`}
+                            >
+                              <div>
+                                <p className="font-medium text-neutral-100">{f.name}</p>
+                                <p className="text-[10px] text-neutral-400 font-mono">{f.userId}</p>
+                              </div>
+                              <span
+                                className={`flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full ${
+                                  f.online
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "bg-neutral-800 text-neutral-500"
+                                }`}
+                              >
+                                <Circle
+                                  className={`w-2 h-2 fill-current ${
+                                    f.online ? "text-emerald-400" : "text-neutral-500"
+                                  }`}
+                                />
+                                {f.inWatchRoom ? "In Room" : f.online ? "Active" : "Offline"}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Direct Voice Call & Video Call (Only connects if friend is Active/Online!) */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => startCall("audio", true)}
+                        className="py-2.5 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-medium flex items-center justify-center gap-1.5"
+                      >
+                        <Phone className="w-4 h-4" />
+                        Voice Call
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startCall("video", true)}
+                        className="py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center justify-center gap-1.5"
+                      >
+                        <Video className="w-4 h-4" />
+                        Video Call (VC)
+                      </button>
+                    </div>
+
+                    {/* "Miss You" Nudges & Direct Private Messages (Exclusive to Private Room!) */}
+                    <div className="pt-3 border-t border-neutral-800 space-y-2.5">
+                      <p className="text-xs font-medium text-rose-300 flex items-center gap-1.5">
+                        <Heart className="w-3.5 h-3.5 text-rose-500 fill-rose-500" />
+                        Quick Nudges & Private Message
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {["Miss You ❤️", "SaathPlay par aao!", "Movie dekhein? 🎬", "Free ho toh call karo 📞"].map(
+                          (preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => sendPrivateNudgeOrMsg(preset)}
+                              className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-rose-600/30 text-xs transition"
+                            >
+                              {preset}
+                            </button>
+                          )
+                        )}
+                      </div>
+
+                      {privateDirectMessages.length > 0 && (
+                        <div className="max-h-28 overflow-y-auto space-y-1 bg-neutral-950 p-2 rounded-xl border border-neutral-800">
+                          {privateDirectMessages.map((pm, idx) => (
+                            <p key={idx} className="text-[11px] text-neutral-300">
+                              <span className="text-rose-400 font-semibold">{pm.from}: </span>
+                              {pm.text} <span className="text-[9px] text-neutral-500">({pm.time})</span>
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          placeholder="Private message likho..."
+                          value={privateMsgInput}
+                          onChange={(e) => setPrivateMsgInput(e.target.value)}
+                          className="flex-1 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none focus:border-rose-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => sendPrivateNudgeOrMsg()}
+                          className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-medium flex items-center gap-1"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Send
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
         </main>
       ) : (
-        /* Room Screen */
+        /* Clean Watch Room Screen (No extra Miss You/Notification clutter — pure watch + room chat!) */
         <main className="max-w-5xl mx-auto p-4 md:p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-4">
             {/* Room Bar + Call Controls */}
@@ -1569,20 +2491,21 @@ export default function SaathPlay() {
                 >
                   {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                 </button>
+                <span className="text-[11px] text-neutral-400">• {partnerStatus}</span>
               </div>
 
               <div className="flex items-center gap-2">
                 {callMode === "none" ? (
                   <>
                     <button
-                      onClick={() => startCall("audio")}
+                      onClick={() => startCall("audio", false)}
                       className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-medium flex items-center gap-1.5"
                     >
                       <Phone className="w-3.5 h-3.5" />
                       Voice Call
                     </button>
                     <button
-                      onClick={() => startCall("video")}
+                      onClick={() => startCall("video", false)}
                       className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5"
                     >
                       <Video className="w-3.5 h-3.5" />
@@ -1621,38 +2544,51 @@ export default function SaathPlay() {
               </div>
             </div>
 
-            {/* Active Live Voice/Video Call Strip */}
+            {/* Active Live Voice/Video Call Strip inside Watch Room */}
             {callMode !== "none" && (
               <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-3 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="relative w-24 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
-                    <video
-                      ref={remoteCallVideoRef}
-                      autoPlay
-                      playsInline
-                      className="w-full h-full object-cover"
-                    />
-                    {!partnerInCall && (
-                      <span className="absolute inset-0 flex items-center justify-center text-[10px] text-neutral-400">
-                        Partner...
-                      </span>
-                    )}
+                {callMode === "video" ? (
+                  <div className="flex items-center gap-3">
+                    <div className="relative w-24 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
+                      <video
+                        ref={remoteCallVideoRef}
+                        autoPlay
+                        playsInline
+                        className="w-full h-full object-cover"
+                      />
+                      {!partnerInCall && (
+                        <span className="absolute inset-0 flex items-center justify-center text-[10px] text-neutral-400">
+                          Ringing...
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative w-20 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
+                      <video
+                        ref={localCallVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute bottom-1 left-1 text-[9px] bg-black/60 px-1 rounded">You</span>
+                    </div>
                   </div>
-                  <div className="relative w-20 h-16 rounded-xl overflow-hidden bg-neutral-950 border border-neutral-800">
-                    <video
-                      ref={localCallVideoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="w-full h-full object-cover"
-                    />
-                    <span className="absolute bottom-1 left-1 text-[9px] bg-black/60 px-1 rounded">You</span>
+                ) : (
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-10 h-10 rounded-full bg-emerald-600/20 border border-emerald-500/40 flex items-center justify-center">
+                      <Phone className="w-4 h-4 text-emerald-400 animate-pulse" />
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold text-emerald-300">Voice Call ({callStateText})</p>
+                      <p className="text-[11px] text-neutral-400">Sirf Mic ON hai (Camera OFF)</p>
+                    </div>
                   </div>
-                </div>
+                )}
+
                 <div className="text-right">
                   <span className="text-xs text-emerald-400 font-medium flex items-center justify-end gap-1">
                     <Radio className="w-3.5 h-3.5 animate-pulse" />
-                    {callMode === "video" ? "Live VC Active" : "Voice Call Active"}
+                    {callMode === "video" ? "Live VC Active" : "Voice Active"}
                   </span>
                   <p className="text-[11px] text-neutral-400 mt-0.5">Movie ke saath baat chalu hai</p>
                 </div>
@@ -1786,12 +2722,12 @@ export default function SaathPlay() {
               )}
             </div>
 
-            {/* Live Screen Share Box (Shows Partner's Screen OR Your Own Live Screen Preview) */}
+            {/* Live Screen Share Box */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-3">
               <div className="flex items-center justify-between mb-2">
                 <p className="text-xs text-neutral-400 flex items-center gap-1.5">
                   <Monitor className="w-3.5 h-3.5 text-sky-400" />
-                  Partner Status: {partnerStatus}
+                  Live Screen Share
                 </p>
                 {(partnerScreenActive || isSharingScreen) && (
                   <span className="text-[11px] bg-sky-500/20 text-sky-300 px-2 py-0.5 rounded-full flex items-center gap-1">
@@ -1826,188 +2762,149 @@ export default function SaathPlay() {
             </div>
           </div>
 
-          {/* Right Column */}
-          <div className="space-y-4">
-            <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 space-y-3">
-              <h3 className="text-sm font-semibold flex items-center gap-2">
-                <Heart className="w-4 h-4 text-rose-500 fill-rose-500" />
-                Partner Phone Notification Alerts
-              </h3>
-              <p className="text-[11px] text-neutral-400">
-                Partner room mein na bhi ho tab bhi uske phone par alert jayega:
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => sendNudge("Miss you! ❤️")}
-                  className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
-                >
-                  Miss You ❤️
-                </button>
-                <button
-                  onClick={() => sendNudge("SaathPlay par aao, video dekhein!")}
-                  className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
-                >
-                  Room Mein Aao
-                </button>
-                <button
-                  onClick={() => sendNudge("Ek minute ruko!")}
-                  className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
-                >
-                  1 Min Ruko
-                </button>
-                <button
-                  onClick={() => sendNudge("Free ho toh call par aao 📞")}
-                  className="py-2 px-3 rounded-xl bg-neutral-800 hover:bg-rose-600/20 text-xs transition"
-                >
-                  Call Par Aao
-                </button>
-              </div>
+          {/* Right Column: Room Chat, Filter Snaps, Voice Notes & Reactions Only */}
+          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 flex flex-col h-[560px]">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold">Room Chat & Filter Snaps</h3>
+              <button
+                onClick={() => openInstantCamera()}
+                className="px-2.5 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                Filter Snap
+              </button>
             </div>
 
-            {/* Chat, Snaps, Voice Notes & Reactions */}
-            <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 flex flex-col h-[460px]">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-semibold">Chat, Snaps & Voice Notes</h3>
-                <button
-                  onClick={() => openInstantCamera()}
-                  className="px-2.5 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-300 text-xs font-medium flex items-center gap-1"
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  Filter Snap
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-                {messages.length === 0 && (
-                  <p className="text-xs text-neutral-500 text-center mt-12">
-                    Message, voice note, video ya filter snap bhejo...
-                  </p>
-                )}
-                {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`flex flex-col max-w-[86%] ${
-                      m.sender === "You" ? "ml-auto items-end" : "items-start"
-                    }`}
-                  >
-                    <div
-                      className={`p-2.5 rounded-2xl text-xs w-full ${
-                        m.sender === "You"
-                          ? "bg-rose-600 text-white"
-                          : "bg-neutral-800 text-neutral-200"
-                      }`}
-                    >
-                      {m.isSnap && (
-                        <span className="inline-block text-[10px] uppercase tracking-wider bg-black/30 px-2 py-0.5 rounded mb-1">
-                          Snap • {m.filterName || "Live"}
-                        </span>
-                      )}
-                      {m.image && (
-                        <img src={m.image} alt="Shared" className="rounded-lg mb-1 max-h-48 w-full object-cover" />
-                      )}
-                      {m.video && (
-                        <video src={m.video} controls playsInline className="rounded-lg mb-1 max-h-48 w-full" />
-                      )}
-                      {m.audio && (
-                        <audio src={m.audio} controls className="h-8 max-w-[210px] my-1" />
-                      )}
-                      {m.text && <p>{m.text}</p>}
-
-                      <div className="flex items-center justify-between gap-2 mt-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setActiveReactionMsgId((prev) => (prev === m.id ? null : m.id))
-                          }
-                          className="text-[11px] opacity-80 hover:opacity-100 bg-black/20 px-2 py-0.5 rounded-full"
-                        >
-                          + React
-                        </button>
-                        <span className="text-[10px] opacity-75">{m.time}</span>
-                      </div>
-                    </div>
-
-                    {activeReactionMsgId === m.id && (
-                      <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-700 px-2.5 py-1.5 rounded-full shadow-lg mt-1 z-10">
-                        {QUICK_REACTIONS.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={() => handleReactToMessage(m.id, emoji)}
-                            className="text-base hover:scale-125 transition"
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {m.reactions && m.reactions.length > 0 && (
-                      <div className="flex items-center gap-1 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded-full -mt-1.5 shadow text-xs">
-                        {m.reactions.map((r, idx) => (
-                          <span key={idx}>{r}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              <form onSubmit={sendChat} className="flex items-center gap-1.5 pt-3 border-t border-neutral-800 mt-2">
-                <button
-                  type="button"
-                  onClick={() => openInstantCamera()}
-                  title="Filter Camera Snap"
-                  className="p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-rose-400"
-                >
-                  <Camera className="w-4 h-4" />
-                </button>
-
-                <label
-                  title="Photo Bhejo"
-                  className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
-                >
-                  <ImageIcon className="w-4 h-4" />
-                  <input type="file" accept="image/*" onChange={handlePhotoShare} className="hidden" />
-                </label>
-
-                <label
-                  title="Video Bhejo"
-                  className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
-                >
-                  <Film className="w-4 h-4" />
-                  <input type="file" accept="video/*" onChange={handleChatVideoShare} className="hidden" />
-                </label>
-
-                <button
-                  type="button"
-                  onClick={toggleVoiceRecording}
-                  title="Voice Note Record Karo"
-                  className={`p-2 rounded-xl transition ${
-                    isRecordingVoice
-                      ? "bg-red-600 text-white animate-pulse"
-                      : "bg-neutral-800 hover:bg-neutral-700 text-emerald-400"
+            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+              {messages.length === 0 && (
+                <p className="text-xs text-neutral-500 text-center mt-16">
+                  Yahan sirf is watch room ke messages, voice notes aur snaps dikhenge...
+                </p>
+              )}
+              {messages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`flex flex-col max-w-[86%] ${
+                    m.sender === "You" ? "ml-auto items-end" : "items-start"
                   }`}
                 >
-                  <Mic className="w-4 h-4" />
-                </button>
+                  <div
+                    className={`p-2.5 rounded-2xl text-xs w-full ${
+                      m.sender === "You"
+                        ? "bg-rose-600 text-white"
+                        : "bg-neutral-800 text-neutral-200"
+                    }`}
+                  >
+                    {m.isSnap && (
+                      <span className="inline-block text-[10px] uppercase tracking-wider bg-black/30 px-2 py-0.5 rounded mb-1">
+                        Snap • {m.filterName || "Live"}
+                      </span>
+                    )}
+                    {m.image && (
+                      <img src={m.image} alt="Shared" className="rounded-lg mb-1 max-h-48 w-full object-cover" />
+                    )}
+                    {m.video && (
+                      <video src={m.video} controls playsInline className="rounded-lg mb-1 max-h-48 w-full" />
+                    )}
+                    {m.audio && (
+                      <audio src={m.audio} controls className="h-8 max-w-[210px] my-1" />
+                    )}
+                    {m.text && <p>{m.text}</p>}
 
-                <input
-                  type="text"
-                  placeholder="Message..."
-                  value={chatText}
-                  onChange={(e) => setChatText(e.target.value)}
-                  className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
-                />
+                    <div className="flex items-center justify-between gap-2 mt-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveReactionMsgId((prev) => (prev === m.id ? null : m.id))
+                        }
+                        className="text-[11px] opacity-80 hover:opacity-100 bg-black/20 px-2 py-0.5 rounded-full"
+                      >
+                        + React
+                      </button>
+                      <span className="text-[10px] opacity-75">{m.time}</span>
+                    </div>
+                  </div>
 
-                <button
-                  type="submit"
-                  className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </form>
+                  {activeReactionMsgId === m.id && (
+                    <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-700 px-2.5 py-1.5 rounded-full shadow-lg mt-1 z-10">
+                      {QUICK_REACTIONS.map((emoji) => (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => handleReactToMessage(m.id, emoji)}
+                          className="text-base hover:scale-125 transition"
+                        >
+                          {emoji}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {m.reactions && m.reactions.length > 0 && (
+                    <div className="flex items-center gap-1 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded-full -mt-1.5 shadow text-xs">
+                      {m.reactions.map((r, idx) => (
+                        <span key={idx}>{r}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
+
+            <form onSubmit={sendChat} className="flex items-center gap-1.5 pt-3 border-t border-neutral-800 mt-2">
+              <button
+                type="button"
+                onClick={() => openInstantCamera()}
+                title="Filter Camera Snap"
+                className="p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-rose-400"
+              >
+                <Camera className="w-4 h-4" />
+              </button>
+
+              <label
+                title="Photo Bhejo"
+                className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
+              >
+                <ImageIcon className="w-4 h-4" />
+                <input type="file" accept="image/*" onChange={handlePhotoShare} className="hidden" />
+              </label>
+
+              <label
+                title="Video Bhejo"
+                className="cursor-pointer p-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
+              >
+                <Film className="w-4 h-4" />
+                <input type="file" accept="video/*" onChange={handleChatVideoShare} className="hidden" />
+              </label>
+
+              <button
+                type="button"
+                onClick={toggleVoiceRecording}
+                title="Voice Note Record Karo"
+                className={`p-2 rounded-xl transition ${
+                  isRecordingVoice
+                    ? "bg-red-600 text-white animate-pulse"
+                    : "bg-neutral-800 hover:bg-neutral-700 text-emerald-400"
+                }`}
+              >
+                <Mic className="w-4 h-4" />
+              </button>
+
+              <input
+                type="text"
+                placeholder="Room message..."
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-neutral-950 border border-neutral-800 text-xs focus:outline-none"
+              />
+
+              <button
+                type="submit"
+                className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
           </div>
         </main>
       )}
