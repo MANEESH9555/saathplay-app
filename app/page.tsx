@@ -30,9 +30,9 @@ import {
 const SERVER_URL = "https://saathplay-server.onrender.com";
 
 type ParsedMedia =
-  | { kind: "youtube"; id: string }
-  | { kind: "iframe"; src: string; label: string }
-  | { kind: "video"; src: string };
+  | { kind: "youtube"; id: string; rawUrl: string }
+  | { kind: "iframe"; src: string; label: string; rawUrl: string }
+  | { kind: "video"; src: string; rawUrl: string };
 
 function parseMediaUrl(raw: string): ParsedMedia {
   const url = raw.trim();
@@ -41,7 +41,7 @@ function parseMediaUrl(raw: string): ParsedMedia {
   const ytMatch = url.match(
     /(?:youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
   );
-  if (ytMatch) return { kind: "youtube", id: ytMatch[1] };
+  if (ytMatch) return { kind: "youtube", id: ytMatch[1], rawUrl: url };
 
   // Vimeo
   const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/);
@@ -50,6 +50,7 @@ function parseMediaUrl(raw: string): ParsedMedia {
       kind: "iframe",
       src: `https://player.vimeo.com/video/${vimeoMatch[1]}?autoplay=1`,
       label: "Vimeo",
+      rawUrl: url,
     };
   }
 
@@ -60,6 +61,7 @@ function parseMediaUrl(raw: string): ParsedMedia {
       kind: "iframe",
       src: `https://www.dailymotion.com/embed/video/${dmMatch[1]}?autoplay=1`,
       label: "Dailymotion",
+      rawUrl: url,
     };
   }
 
@@ -70,43 +72,17 @@ function parseMediaUrl(raw: string): ParsedMedia {
       kind: "iframe",
       src: `https://drive.google.com/file/d/${driveMatch[1]}/preview`,
       label: "Google Drive",
+      rawUrl: url,
     };
   }
 
   // Direct video files (.mp4, .webm, .ogg, .m3u8, etc.)
   if (/\.(mp4|webm|ogg|mov|m3u8)(\?.*)?$/i.test(url) || url.startsWith("blob:")) {
-    return { kind: "video", src: url };
+    return { kind: "video", src: url, rawUrl: url };
   }
 
   // Any other embeddable web player link
-  return { kind: "iframe", src: url, label: "Web Player" };
-}
-
-declare global {
-  interface Window {
-    YT?: {
-      Player: new (
-        elementId: string | HTMLElement,
-        options: {
-          videoId: string;
-          playerVars?: Record<string, number | string>;
-          events?: {
-            onStateChange?: (event: { data: number; target: YTPlayer }) => void;
-          };
-        }
-      ) => YTPlayer;
-    };
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
-
-interface YTPlayer {
-  playVideo: () => void;
-  pauseVideo: () => void;
-  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
-  getCurrentTime: () => number;
-  loadVideoById: (videoId: string) => void;
-  destroy: () => void;
+  return { kind: "iframe", src: url, label: "Web Player", rawUrl: url };
 }
 
 interface ChatMessage {
@@ -123,48 +99,13 @@ interface ChatMessage {
 }
 
 const CAMERA_FILTERS = [
-  {
-    id: "normal",
-    name: "Normal",
-    css: "none",
-    overlay: "none",
-  },
-  {
-    id: "glow",
-    name: "Soft Glow",
-    css: "brightness(1.12) contrast(1.04) saturate(1.18)",
-    overlay: "none",
-  },
-  {
-    id: "rose",
-    name: "Warm Rose",
-    css: "sepia(0.18) saturate(1.35) brightness(1.06) hue-rotate(-12deg)",
-    overlay: "hearts",
-  },
-  {
-    id: "love",
-    name: "Love Frame",
-    css: "brightness(1.08) saturate(1.2)",
-    overlay: "loveframe",
-  },
-  {
-    id: "cool",
-    name: "Cool Blue",
-    css: "contrast(1.08) saturate(1.15) hue-rotate(14deg) brightness(1.03)",
-    overlay: "none",
-  },
-  {
-    id: "vintage",
-    name: "Vintage",
-    css: "sepia(0.45) contrast(1.12) brightness(0.96)",
-    overlay: "none",
-  },
-  {
-    id: "bw",
-    name: "B&W Noir",
-    css: "grayscale(1) contrast(1.22)",
-    overlay: "none",
-  },
+  { id: "normal", name: "Normal", css: "none", overlay: "none" },
+  { id: "glow", name: "Soft Glow", css: "brightness(1.12) contrast(1.04) saturate(1.18)", overlay: "none" },
+  { id: "rose", name: "Warm Rose", css: "sepia(0.18) saturate(1.35) brightness(1.06) hue-rotate(-12deg)", overlay: "hearts" },
+  { id: "love", name: "Love Frame", css: "brightness(1.08) saturate(1.2)", overlay: "loveframe" },
+  { id: "cool", name: "Cool Blue", css: "contrast(1.08) saturate(1.15) hue-rotate(14deg) brightness(1.03)", overlay: "none" },
+  { id: "vintage", name: "Vintage", css: "sepia(0.45) contrast(1.12) brightness(0.96)", overlay: "none" },
+  { id: "bw", name: "B&W Noir", css: "grayscale(1) contrast(1.22)", overlay: "none" },
 ];
 
 const QUICK_REACTIONS = ["❤️", "😍", "😂", "🔥", "😢", "👍"];
@@ -178,24 +119,24 @@ export default function SaathPlay() {
   const [copied, setCopied] = useState(false);
   const [partnerStatus, setPartnerStatus] = useState("Partner ka intezar...");
 
-  // Media Player State (MP4, YouTube, Vimeo, Drive, Web)
+  const defaultMp4 =
+    "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
   const [media, setMedia] = useState<ParsedMedia>({
     kind: "video",
-    src: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+    src: defaultMp4,
+    rawUrl: defaultMp4,
   });
   const [urlInput, setUrlInput] = useState("");
   const [isStreamingLocal, setIsStreamingLocal] = useState(false);
   const [receivingLiveVideo, setReceivingLiveVideo] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const ytPlayerRef = useRef<YTPlayer | null>(null);
-  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const isRemoteAction = useRef(false);
   const roomIdRef = useRef("");
   const mediaRef = useRef<ParsedMedia>(media);
-  const lastYtTimeRef = useRef<number>(0);
 
-  // WebRTC Refs (Movie Stream, Screen Share, Live Voice/Video Call)
+  // WebRTC Refs
   const videoPeerRef = useRef<RTCPeerConnection | null>(null);
   const localVideoStreamRef = useRef<MediaStream | null>(null);
 
@@ -204,7 +145,7 @@ export default function SaathPlay() {
   const screenPeerRef = useRef<RTCPeerConnection | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
 
-  // Voice & Video Call State (works simultaneously while watching movies!)
+  // Voice & Video Call State
   const [callMode, setCallMode] = useState<"none" | "audio" | "video">("none");
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
@@ -221,7 +162,7 @@ export default function SaathPlay() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const isRemoteMusicAction = useRef(false);
 
-  // Instant Camera Snap + Face/Mood Filters State
+  // Instant Camera Snap + Filters State
   const [cameraOpen, setCameraOpen] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [selectedFilterId, setSelectedFilterId] = useState("glow");
@@ -250,70 +191,39 @@ export default function SaathPlay() {
     mediaRef.current = media;
   }, [media]);
 
-  // Load YouTube IFrame API
+  // Helper to send command to YouTube embed iframe via postMessage
+  const sendYouTubeCommand = (func: string, args: unknown[] = []) => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      JSON.stringify({ event: "command", func, args }),
+      "*"
+    );
+  };
+
+  // Listen for YouTube iframe play/pause state updates
   useEffect(() => {
-    if (typeof window !== "undefined" && !window.YT) {
-      const tag = document.createElement("script");
-      tag.src = "https://www.youtube.com/iframe_api";
-      document.body.appendChild(tag);
-    }
-  }, []);
-
-  // YouTube Player Lifecycle
-  useEffect(() => {
-    if (media.kind !== "youtube") {
-      if (ytPlayerRef.current) {
-        ytPlayerRef.current.destroy();
-        ytPlayerRef.current = null;
+    const onWindowMessage = (event: MessageEvent) => {
+      if (typeof event.data !== "string") return;
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed.event === "infoDelivery" && parsed.info) {
+          if (isRemoteAction.current || !socket || !roomIdRef.current) return;
+          const state = parsed.info.playerState;
+          const currentTime = parsed.info.currentTime || 0;
+          if (state === 1) {
+            socket.emit("video-action", { roomId: roomIdRef.current, type: "play", currentTime });
+          } else if (state === 2) {
+            socket.emit("video-action", { roomId: roomIdRef.current, type: "pause", currentTime });
+          }
+        }
+      } catch {
+        // ignore non-JSON messages
       }
-      return;
-    }
-
-    const ytId = media.id;
-    const createPlayer = () => {
-      if (!window.YT || !window.YT.Player || !ytContainerRef.current) return;
-      if (ytPlayerRef.current) {
-        ytPlayerRef.current.loadVideoById(ytId);
-        return;
-      }
-
-      ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
-        videoId: ytId,
-        playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1 },
-        events: {
-          onStateChange: (event) => {
-            if (isRemoteAction.current || !socket || !roomIdRef.current) return;
-            const currentTime = event.target.getCurrentTime() || 0;
-            lastYtTimeRef.current = currentTime;
-
-            if (event.data === 1) {
-              socket.emit("video-action", { roomId: roomIdRef.current, type: "play", currentTime });
-            } else if (event.data === 2) {
-              socket.emit("video-action", { roomId: roomIdRef.current, type: "pause", currentTime });
-            }
-          },
-        },
-      });
     };
-
-    if (window.YT && window.YT.Player) createPlayer();
-    else window.onYouTubeIframeAPIReady = createPlayer;
-  }, [media, socket]);
-
-  // Detect YouTube manual seek
-  useEffect(() => {
-    if (media.kind !== "youtube" || !socket) return;
-    const interval = setInterval(() => {
-      const player = ytPlayerRef.current;
-      if (!player || typeof player.getCurrentTime !== "function" || isRemoteAction.current) return;
-      const now = player.getCurrentTime();
-      if (Math.abs(now - lastYtTimeRef.current) > 2.2) {
-        socket.emit("video-action", { roomId: roomIdRef.current, type: "seek", currentTime: now });
-      }
-      lastYtTimeRef.current = now;
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [media.kind, socket]);
+    window.addEventListener("message", onWindowMessage);
+    return () => window.removeEventListener("message", onWindowMessage);
+  }, [socket]);
 
   // Socket Connection & Handlers
   useEffect(() => {
@@ -326,6 +236,23 @@ export default function SaathPlay() {
     newSocket.on("user-joined", () => {
       setPartnerStatus("Partner jud gaya hai!");
       showToast("Tumhara partner room mein aa gaya!");
+
+      // Auto-sync current video/YouTube link to newly joined partner!
+      const currentMedia = mediaRef.current;
+      if (currentMedia.rawUrl && !currentMedia.rawUrl.startsWith("blob:")) {
+        newSocket.emit("video-action", {
+          roomId: roomIdRef.current,
+          type: "change-video",
+          currentTime: 0,
+          url: currentMedia.rawUrl,
+        });
+        newSocket.emit("send-message", {
+          roomId: roomIdRef.current,
+          syncMediaUrl: currentMedia.rawUrl,
+          time: "",
+        });
+      }
+
       if (localVideoStreamRef.current) {
         startLiveVideoBroadcast(newSocket, roomIdRef.current, localVideoStreamRef.current);
       }
@@ -333,7 +260,6 @@ export default function SaathPlay() {
 
     // Video & Music Sync Handler
     newSocket.on("video-action", (data: { type: string; currentTime: number; url?: string }) => {
-      // Handle Music Sync Events
       if (data.type.startsWith("music-")) {
         const audio = audioRef.current;
         isRemoteMusicAction.current = true;
@@ -358,7 +284,6 @@ export default function SaathPlay() {
         return;
       }
 
-      // Handle Video Sync Events
       isRemoteAction.current = true;
 
       if (data.type === "change-video" && data.url) {
@@ -368,19 +293,14 @@ export default function SaathPlay() {
         const parsed = parseMediaUrl(data.url);
         setMedia(parsed);
         showToast("Partner ne naya video lagaya hai!");
-      } else if (mediaRef.current.kind === "youtube" && ytPlayerRef.current) {
-        const player = ytPlayerRef.current;
+      } else if (mediaRef.current.kind === "youtube") {
         if (data.type === "play") {
-          if (Math.abs((player.getCurrentTime() || 0) - data.currentTime) > 1.5) {
-            player.seekTo(data.currentTime, true);
-          }
-          player.playVideo();
+          sendYouTubeCommand("seekTo", [data.currentTime, true]);
+          sendYouTubeCommand("playVideo");
         } else if (data.type === "pause") {
-          player.seekTo(data.currentTime, true);
-          player.pauseVideo();
+          sendYouTubeCommand("pauseVideo");
         } else if (data.type === "seek") {
-          player.seekTo(data.currentTime, true);
-          lastYtTimeRef.current = data.currentTime;
+          sendYouTubeCommand("seekTo", [data.currentTime, true]);
         }
       } else if (mediaRef.current.kind === "video") {
         const video = videoRef.current;
@@ -402,7 +322,7 @@ export default function SaathPlay() {
       }, 600);
     });
 
-    // WebRTC Signaling (Movie Broadcast, Screen Share & Live Voice/Video Call)
+    // WebRTC Signaling
     newSocket.on(
       "webrtc-offer",
       async (payload: { offer: RTCSessionDescriptionInit; channel?: string } | RTCSessionDescriptionInit) => {
@@ -479,10 +399,28 @@ export default function SaathPlay() {
       showToast(data.message || "Partner ne tumhe yaad kiya!");
     });
 
-    // Chat, Photo, Video, Snap, Voice Note & Reactions
+    // Chat, Media Sync Backup, Snaps, Voice Notes & Reactions
     newSocket.on(
       "receive-message",
-      (data: Omit<ChatMessage, "sender"> & { reactionTargetId?: string; emoji?: string }) => {
+      (
+        data: Omit<ChatMessage, "sender"> & {
+          reactionTargetId?: string;
+          emoji?: string;
+          syncMediaUrl?: string;
+        }
+      ) => {
+        // Backup media URL sync (guarantees YouTube/links always appear on partner's screen)
+        if (data.syncMediaUrl) {
+          if (mediaRef.current.rawUrl !== data.syncMediaUrl) {
+            setReceivingLiveVideo(false);
+            setIsStreamingLocal(false);
+            if (videoRef.current) videoRef.current.srcObject = null;
+            setMedia(parseMediaUrl(data.syncMediaUrl));
+            showToast("Partner ne naya video lagaya hai!");
+          }
+          return;
+        }
+
         if (data.reactionTargetId && data.emoji) {
           setMessages((prev) =>
             prev.map((msg) =>
@@ -526,7 +464,7 @@ export default function SaathPlay() {
 
     pc.ontrack = (event) => {
       if (channel === "video") {
-        setMedia({ kind: "video", src: "" });
+        setMedia({ kind: "video", src: "", rawUrl: "" });
         setReceivingLiveVideo(true);
         if (videoRef.current) {
           videoRef.current.srcObject = event.streams[0];
@@ -569,7 +507,6 @@ export default function SaathPlay() {
     sock.emit("webrtc-offer", { roomId: activeRoom, offer, channel: "video" });
   };
 
-  // Start Voice Call or Video Call (VC)
   const startCall = async (mode: "audio" | "video") => {
     if (!socket || !roomIdRef.current) return;
     try {
@@ -652,7 +589,6 @@ export default function SaathPlay() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Online Video Link Loader (YouTube, Vimeo, Dailymotion, Drive, MP4, Web)
   const emitVideoEvent = (type: string, extraUrl?: string) => {
     if (isRemoteAction.current || isStreamingLocal || receivingLiveVideo || !socket || !roomId) return;
     const currentTime = videoRef.current?.currentTime || 0;
@@ -673,18 +609,18 @@ export default function SaathPlay() {
 
     if (socket && roomId) {
       socket.emit("video-action", { roomId, type: "change-video", currentTime: 0, url: cleanUrl });
+      socket.emit("send-message", { roomId, syncMediaUrl: cleanUrl, time: "" });
     }
     setUrlInput("");
   };
 
-  // Local Movie File -> Live Stream to Partner
   const handleLocalVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !socket) return;
 
     setReceivingLiveVideo(false);
     const localBlob = URL.createObjectURL(file);
-    setMedia({ kind: "video", src: localBlob });
+    setMedia({ kind: "video", src: localBlob, rawUrl: localBlob });
 
     setTimeout(() => {
       if (!videoRef.current) return;
@@ -716,7 +652,6 @@ export default function SaathPlay() {
     }, 50);
   };
 
-  // Together Music Player Controls
   const handleLoadMusic = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = musicInput.trim();
@@ -744,7 +679,6 @@ export default function SaathPlay() {
     socket.emit("video-action", { roomId, type, currentTime });
   };
 
-  // Screen Share
   const startScreenShare = async () => {
     try {
       if (!socket) return;
@@ -771,7 +705,6 @@ export default function SaathPlay() {
     setIsSharingScreen(false);
   };
 
-  // Instant Live Camera Snap + Filters
   const openInstantCamera = async (mode: "user" | "environment" = facingMode) => {
     try {
       cameraStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -815,7 +748,6 @@ export default function SaathPlay() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Apply selected Snapchat-style color filter to captured photo
     ctx.filter = activeFilter.css;
     if (facingMode === "user") {
       ctx.save();
@@ -828,7 +760,6 @@ export default function SaathPlay() {
     }
     ctx.filter = "none";
 
-    // Draw Snapchat-style AR Overlays (Hearts / Love Frame)
     if (activeFilter.overlay === "hearts") {
       ctx.font = `${Math.round(w * 0.08)}px sans-serif`;
       ctx.fillText("💖", w * 0.08, h * 0.14);
@@ -873,7 +804,6 @@ export default function SaathPlay() {
     showToast(`${activeFilter.name} snap partner ko bhej diya!`);
   };
 
-  // Voice Note Recording
   const toggleVoiceRecording = async () => {
     if (isRecordingVoice && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
@@ -913,7 +843,6 @@ export default function SaathPlay() {
     }
   };
 
-  // React to any Photo, Snap, Video, Voice Note or Message
   const handleReactToMessage = (targetId: string, emoji: string) => {
     setMessages((prev) =>
       prev.map((msg) =>
@@ -931,7 +860,6 @@ export default function SaathPlay() {
     setActiveReactionMsgId(null);
   };
 
-  // Silent Nudge, Chat, Photo & Video Transfer
   const sendNudge = (msg: string) => {
     socket?.emit("send-nudge", { roomId, message: msg });
     showToast("Nudge bhej diya gaya!");
@@ -1002,7 +930,6 @@ export default function SaathPlay() {
               </button>
             </div>
 
-            {/* Live Filtered Camera Preview */}
             <div className="relative w-full aspect-[3/4] bg-black overflow-hidden">
               <video
                 ref={cameraVideoRef}
@@ -1016,7 +943,6 @@ export default function SaathPlay() {
                 className="w-full h-full object-cover"
               />
 
-              {/* Live AR Overlay Preview */}
               {activeFilter.overlay === "hearts" && (
                 <div className="pointer-events-none absolute inset-0">
                   <span className="absolute top-5 left-5 text-3xl animate-bounce">💖</span>
@@ -1034,7 +960,6 @@ export default function SaathPlay() {
               )}
             </div>
 
-            {/* Horizontal Filter Selector Strip */}
             <div className="px-3 pt-3 flex items-center gap-2 overflow-x-auto bg-neutral-900">
               {CAMERA_FILTERS.map((f) => (
                 <button
@@ -1157,7 +1082,6 @@ export default function SaathPlay() {
                 </button>
               </div>
 
-              {/* Voice Call & Video Call Buttons */}
               <div className="flex items-center gap-2">
                 {callMode === "none" ? (
                   <>
@@ -1208,7 +1132,7 @@ export default function SaathPlay() {
               </div>
             </div>
 
-            {/* Active Live Voice/Video Call Strip (stays visible while watching movie!) */}
+            {/* Active Live Voice/Video Call Strip */}
             {callMode !== "none" && (
               <div className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-3 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -1249,11 +1173,17 @@ export default function SaathPlay() {
             {/* Main Video / YouTube / Web Player */}
             <div className="bg-black rounded-2xl overflow-hidden border border-neutral-800 shadow-xl">
               {media.kind === "youtube" ? (
-                <div className="w-full aspect-video bg-black">
-                  <div ref={ytContainerRef} className="w-full h-full" />
-                </div>
+                <iframe
+                  key={media.id}
+                  ref={ytIframeRef}
+                  src={`https://www.youtube.com/embed/${media.id}?enablejsapi=1&autoplay=1&playsinline=1&rel=0`}
+                  allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                  allowFullScreen
+                  className="w-full aspect-video bg-black border-0"
+                />
               ) : media.kind === "iframe" ? (
                 <iframe
+                  key={media.src}
                   src={media.src}
                   allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
                   allowFullScreen
@@ -1326,7 +1256,6 @@ export default function SaathPlay() {
                 )}
               </div>
 
-              {/* Together Music Section */}
               {showMusicBar && (
                 <div className="pt-3 border-t border-neutral-800 space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -1385,7 +1314,7 @@ export default function SaathPlay() {
             </div>
           </div>
 
-          {/* Right Column: Nudges + Rich Chat */}
+          {/* Right Column */}
           <div className="space-y-4">
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 space-y-3">
               <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -1420,7 +1349,7 @@ export default function SaathPlay() {
               </div>
             </div>
 
-            {/* Chat, Live Filter Snap, Voice Note, Photo, Video & Reactions */}
+            {/* Chat, Snaps, Voice Notes & Reactions */}
             <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 flex flex-col h-[460px]">
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-semibold">Chat, Snaps & Voice Notes</h3>
@@ -1483,7 +1412,6 @@ export default function SaathPlay() {
                       </div>
                     </div>
 
-                    {/* Reaction Picker Popover */}
                     {activeReactionMsgId === m.id && (
                       <div className="flex items-center gap-1.5 bg-neutral-950 border border-neutral-700 px-2.5 py-1.5 rounded-full shadow-lg mt-1 z-10">
                         {QUICK_REACTIONS.map((emoji) => (
@@ -1499,7 +1427,6 @@ export default function SaathPlay() {
                       </div>
                     )}
 
-                    {/* Applied Reactions Badge */}
                     {m.reactions && m.reactions.length > 0 && (
                       <div className="flex items-center gap-1 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded-full -mt-1.5 shadow text-xs">
                         {m.reactions.map((r, idx) => (
@@ -1511,7 +1438,6 @@ export default function SaathPlay() {
                 ))}
               </div>
 
-              {/* Chat Input + Media Buttons */}
               <form onSubmit={sendChat} className="flex items-center gap-1.5 pt-3 border-t border-neutral-800 mt-2">
                 <button
                   type="button"
